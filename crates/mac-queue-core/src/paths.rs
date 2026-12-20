@@ -65,6 +65,14 @@ mod tests {
     }
 
     #[test]
+    fn missing_home_gives_an_absolute_path() {
+        assert_eq!(
+            paths(&[]),
+            pair(DEFAULT_DIR, "/Library/Logs/reprise-mac-queue.jsonl")
+        );
+    }
+
+    #[test]
     fn log_goes_into_a_custom_folder() {
         assert_eq!(
             paths(&[("HOME", "/home/a"), ("MAC_QUEUE_DIR", "/q")]),
