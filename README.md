@@ -26,7 +26,7 @@ The first three files are the queue that is in use. They must stay in the same f
 
 ## Rust checks
 
-GitHub Actions runs these checks on macOS and Linux for each pull request. To run them on your computer, use these commands in the main folder of the repository:
+GitHub Actions runs these checks on macOS and Linux for each pull request and each push to `main`. To run them on your computer, use these commands in the main folder of the repository:
 
 ```sh
 cargo fmt --all --check
