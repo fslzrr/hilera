@@ -4,7 +4,7 @@
 It only reads: the queue folder, the event log, the process list and the thread titles.
 The page is visible on this Mac only. The server stops 30 minutes after the last open page.
 """
-import glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
+import collections, glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DIR = os.environ.get("MAC_QUEUE_DIR", "/tmp/reprise-mac-queue")
@@ -15,6 +15,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 IDLE = 30 * 60
 last_request = time.monotonic()
 cache = {}
+# The load of the last 30 minutes, one value every 5 seconds. It is lost when the server stops.
+loads = collections.deque(maxlen=360)
 
 
 def cached(key, seconds, make):
@@ -247,7 +249,7 @@ def state():
     return {
         "now": now, "active": active, "waiting": waiting, "outside": outside,
         "history": [describe(j, jobs) for j in history[:200] if (j.get("ended") or j["queued"]) > now - 7 * 86400],
-        "load": os.getloadavg()[0], "cores": os.cpu_count(),
+        "load": os.getloadavg()[0], "cores": os.cpu_count(), "loads": list(loads),
     }
 
 
@@ -299,6 +301,12 @@ def main():
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
+
+    def measure():
+        while True:
+            loads.append([round(time.time(), 1), round(os.getloadavg()[0], 1)])
+            time.sleep(5)
+    threading.Thread(target=measure, daemon=True).start()
 
     def watch():
         while time.monotonic() - last_request < IDLE:

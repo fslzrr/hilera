@@ -20,9 +20,15 @@ code{font:12.5px ui-monospace,Menlo,monospace}
 #strip{position:relative;height:44px;border-radius:8px;background:var(--bg);overflow:hidden}#strip i{position:absolute;top:0;bottom:0;background:var(--idle);min-width:2px}#strip i.bad{background:var(--warn)}#strip i.now{background:var(--signal)}
 .axis{display:flex;justify-content:space-between;margin-top:6px}
 .scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--soft);font-weight:500;font-size:13px}th,td{padding:8px 14px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border:0}td.n{white-space:nowrap}
+#load{margin-top:20px}#say{font-size:24px;font-weight:700;line-height:1.2}
+#cores{display:flex;gap:6px;margin:16px 0 12px}#cores i{flex:1;max-width:46px;aspect-ratio:1;border-radius:7px;background:var(--idle);overflow:hidden;display:flex;align-items:end}#cores b{width:100%;background:var(--signal)}
+#rings{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}#rings i{width:11px;height:11px;border-radius:50%;border:2px solid var(--signal)}
+#load h3{font-size:14px;margin:24px 0 6px}#chart{display:block;width:100%;height:180px}#chart text{fill:var(--soft);font-size:13px}
 </style></head><body><main>
 <header><h1>Mac queue</h1><div id="mac" class="soft small">Loading…</div></header>
 <div id="outside"></div>
+<section id="load" class="card"><div id="say">Loading…</div><div id="cores" aria-hidden="true"></div><div id="cap" class="soft small"></div><div id="rings" aria-hidden="true"></div>
+<h3>Last 30 minutes</h3><svg id="chart" role="img" aria-label="Mac load in the last 30 minutes"></svg><div id="tip" class="soft small"></div></section>
 <section id="active" class="card"></section>
 <h2 id="wh">Next in the queue</h2><section id="waiting" class="card"></section>
 <h2>Last 12 hours</h2><section class="card"><div id="strip"></div><div class="axis soft small"><span>12 h ago</span><span id="sum"></span><span>now</span></div></section>
@@ -38,7 +44,27 @@ const result=j=>!j.ended?['Lost: killed or Mac restarted',1]:!j.started?['Cancel
 let s=null,skew=0;
 function details(j){const d=el('dl');const add=(k,v)=>v&&d.append(el('dt','',k),el('dd','',v));
  add('Thread',who(j));add('Branch',j.branch);add('Folder',j.folder);add('Command',j.command&&el('code','',j.command));return d}
+let hover=null;
+// The load is the average number of tasks that run or wait, over about one minute. Above the number of cores, tasks wait.
+function drawLoad(now){const v=s.load,c=s.cores,wait=Math.max(0,Math.round(v-c)),L=s.loads.filter(d=>d[0]>now-1800);
+ const before=L.filter(d=>d[0]<=now-60).pop(),trend=!before?'':v>before[1]*1.05+.3?', and the load rises':v<before[1]*.95-.3?', and the load falls':'';
+ $('say').textContent=(v<c?'The Mac has room':v<3*c?'The Mac is busy':'The Mac is overloaded')+trend;
+ $('cores').replaceChildren(...Array.from({length:c},(_,i)=>{const b=el('b');b.style.height=Math.max(0,Math.min(1,v-i))*100+'%';return el('i','',b)}));
+ $('cap').textContent=`About ${Math.min(c,Math.round(v))} of ${c} cores busy. `+(wait?`About ${wait} ${wait===1?'task waits':'tasks wait'}${wait>200?' (200 rings shown)':''}:`:'No task waits.');
+ $('rings').replaceChildren(...Array.from({length:Math.min(200,wait)},()=>el('i')));
+ const W=$('chart').clientWidth,m=Math.max(2*c,Math.ceil(Math.max(0,...L.map(d=>d[1]))/10)*10),X=t=>34+(t-now+1800)/1800*(W-42),Y=n=>152-n/m*140;
+ // A gap of more than 30 seconds means that the Mac slept. The line stops there.
+ const parts=[];L.forEach((d,i)=>{if(!i||d[0]-L[i-1][0]>30)parts.push([]);parts[parts.length-1].push(d)});
+ let g='';for(const p of parts){const q=p.map(d=>X(d[0]).toFixed(1)+','+Y(d[1]).toFixed(1)).join(' ');g+=`<polygon points="${X(p[0][0])},152 ${q} ${X(p[p.length-1][0])},152" fill="var(--tint)"/><polyline points="${q}" fill="none" stroke="var(--signal)" stroke-width="2" stroke-linejoin="round"/>`}
+ const near=L.length&&hover!=null?L.reduce((a,b)=>Math.abs(X(b[0])-hover)<Math.abs(X(a[0])-hover)?b:a):L[L.length-1];
+ if(near)g+=`<circle r="5" cx="${X(near[0])}" cy="${Y(near[1])}" fill="var(--signal)" stroke="var(--surface)" stroke-width="2"/>`;
+ $('chart').innerHTML=`<line x1="34" x2="${W-8}" y1="152" y2="152" stroke="var(--line)"/>${g}<line x1="34" x2="${W-8}" y1="${Y(c)}" y2="${Y(c)}" stroke="var(--ink)" stroke-dasharray="5 4"/><text x="0" y="${Y(c)+4}">${c}</text><text x="0" y="${Y(m)+4}">${m}</text><text x="34" y="174">30 min ago</text><text x="${W-8}" y="174" text-anchor="end">now</text>`;
+ $('tip').textContent=near&&hover!=null?`${new Date(near[0]*1000).toLocaleTimeString()}: load ${near[1].toFixed(1)}`:`Above the dashed line, tasks wait.${L.length&&L[0][0]>now-1740?' The chart fills while this page is open.':''}`}
+$('chart').onpointermove=e=>{hover=e.clientX-$('chart').getBoundingClientRect().left;if(s)drawLoad(Date.now()/1000+skew)};
+$('chart').onpointerleave=()=>{hover=null;if(s)drawLoad(Date.now()/1000+skew)};
+onresize=()=>{if(s)drawLoad(Date.now()/1000+skew)};
 function draw(){const now=Date.now()/1000+skew,a=s.active;
+ drawLoad(now);
  $('mac').textContent=`Mac load ${s.load.toFixed(1)} on ${s.cores} cores`;
  $('outside').replaceChildren(...s.outside.map(o=>el('p','warn',`Outside the queue: xcodebuild (process ${o.pid}) runs at the same time. ${o.thread?who(o):o.folder}`)));
  const A=$('active');
