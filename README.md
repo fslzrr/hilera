@@ -25,7 +25,7 @@ Do not use `kill -9` to stop a job, because its command then continues to run.
 
 The command `hilera dashboard` starts the app and returns when the window is open. The app continues to run after the terminal or the agent that started it ends. If the app already runs, the command shows the window of that app. Each queue has one app and one tray icon at most.
 
-If the window cannot open, the command shows the reason, and its exit code is 1. This occurs on a Linux computer without a display, and with a program that was built without the app. If there is no window after 60 seconds, the command stops the app and fails too.
+If the window cannot open, the command shows the reason, and its exit code is 1. This occurs on a Linux computer without a display, and with a program that was built without the app. If there is no window after 60 seconds, the command stops the new app and fails too. If an app already runs but does not show its window within 55 seconds, the command fails and that app continues.
 
 The command `hilera app` does the same, but it runs until you quit the app, and the terminal shows the messages of the app. Use it to find a problem, or to start the app with a service manager. `hilera dashboard` starts this command in the background.
 

@@ -117,6 +117,15 @@ impl Lookup {
                 }
                 let mut git = Command::new("git");
                 git.args(["-C", folder, "branch", "--show-current"]);
+                // A Git hook can start the app. Its variables would select the wrong repository.
+                for name in [
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_COMMON_DIR",
+                    "GIT_INDEX_FILE",
+                ] {
+                    git.env_remove(name);
+                }
                 let (_, branch) = sys::output(&mut git).ok()?;
                 Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
             },

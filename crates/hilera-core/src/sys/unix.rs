@@ -53,10 +53,13 @@ pub fn on_wake(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
     Ok(())
 }
 
-/// Sends a message to a process. A process that did not call `on_wake` ends.
+/// Sends a message to a process. A process that did not call `on_wake` ends. It is not an error if
+/// the process is already gone.
 pub fn wake(pid: i32) -> io::Result<()> {
-    let pid = Pid::from_raw(pid).ok_or(Errno::SRCH)?;
-    Ok(kill_process(pid, Signal::USR1)?)
+    match Pid::from_raw(pid).map(|pid| kill_process(pid, Signal::USR1)) {
+        Some(Err(error)) if error != Errno::SRCH => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Starts a command that continues to run after this process, its terminal and its caller end. It
@@ -72,8 +75,17 @@ pub fn start_in_background(command: &mut Command, limit: Duration) -> Result<(),
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: the function makes one system call and uses no memory of the parent process.
-    unsafe { command.pre_exec(|| Ok(setsid().map(|_| ())?)) };
+    // SAFETY: the function only makes system calls that are allowed here. It does not allocate.
+    unsafe {
+        command.pre_exec(|| {
+            // Signals that the caller blocks would stay blocked as long as the command runs.
+            let mut none = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            setsid()?;
+            Ok(())
+        })
+    };
     let mut child = command.spawn().map_err(failed)?;
     let mut stdout = child.stdout.take().expect("stdout is a pipe");
     let (sender, answer) = mpsc::channel();

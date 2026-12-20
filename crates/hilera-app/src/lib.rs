@@ -13,7 +13,7 @@ mod live;
 mod tray;
 mod window;
 
-use std::{panic, process};
+use std::{mem, panic, process};
 
 use futures::{StreamExt, channel::mpsc::unbounded};
 use gpui::{
@@ -109,13 +109,17 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Tells other processes that the window is open.
+/// Tells other processes that the window is visible.
 fn announce(cx: &mut App) {
+    // A test has no other processes.
+    if !cx.has_global::<Public>() {
+        return;
+    }
     let public = cx.global_mut::<Public>();
     if let Err(error) = public.instance.announce() {
         say!("a second start cannot find this app: {}", reason(&error));
     }
-    if std::mem::take(&mut public.has_waiting_parent)
+    if mem::take(&mut public.has_waiting_parent)
         && let Err(error) = sys::is_ready()
     {
         say!("cannot answer the command: {}", reason(&error));
@@ -163,6 +167,7 @@ fn show_window(cx: &mut App) {
         && window.update(cx, |_, w, _| w.activate_window()).is_ok()
     {
         cx.activate(true);
+        announce(cx);
         return;
     }
     cx.global_mut::<Main>().is_opening = true;
