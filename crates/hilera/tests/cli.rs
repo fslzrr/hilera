@@ -665,8 +665,12 @@ fn the_program_works_through_a_link() {
     symlink(env!("CARGO_BIN_EXE_hilera"), &link).unwrap();
     let run = |args: &[&str]| {
         let mut command = Command::new(&link);
-        command.args(args).env("HILERA_DIR", queue.0.path());
-        stderr(&command.env_remove("HILERA_HELD").output().unwrap())
+        command
+            .args(args)
+            .env("HILERA_DIR", queue.0.path())
+            .env_remove("HILERA_LOG")
+            .env_remove("HILERA_HELD");
+        stderr(&command.output().unwrap())
     };
     let text = run(&["a job", "true"]);
     assert!(text.starts_with("hilera: \"a job\" starts"), "{text}");
