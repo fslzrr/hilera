@@ -120,6 +120,21 @@ fn code(mut child: Child) -> Option<i32> {
     child.wait().unwrap().code()
 }
 
+/// Waits for the end of a job that got a stop signal. If the stop had no effect, the message shows
+/// how far it came: to the queue ("stopped" is 1), or also to the job.
+fn assert_stopped(queue: &Queue, job: Child) {
+    let began = Instant::now();
+    let out = job.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(143),
+        "the job ended {:?} after the stop\n{}{:#?}",
+        began.elapsed(),
+        stderr(&out),
+        queue.events()
+    );
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -518,11 +533,14 @@ fn a_nested_call_does_not_wait() {
 fn a_stop_ends_the_job_with_its_child_processes() {
     for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
         let queue = Queue::new();
-        let job = queue.start(&["a job", "sh", "-c", "sleep 60 & echo $! > child; wait"]);
+        // "sleep" can end before the shell gets the signal. "wait $!" then gives the exit code of
+        // "sleep", which is also 143. A plain "wait" gives 0.
+        let script = "sleep 60 & echo $! > child; wait $!";
+        let job = queue.start(&["a job", "sh", "-c", script]);
         let child = queue.pid("child");
         send(&job, signal);
         // The job gets TERM for each stop signal.
-        assert_eq!(code(job), Some(143));
+        assert_stopped(&queue, job);
         until_gone(child);
         assert_eq!(queue.status(), "active: nothing\n");
         let end = queue.events().pop().unwrap();
@@ -653,8 +671,29 @@ fn a_terminal_stop_reaches_the_job() {
         .unwrap();
     let child = queue.pid("child");
     kill_process_group(Pid::from_child(&job), Signal::INT).unwrap();
-    assert_eq!(code(job), Some(143));
+    assert_stopped(&queue, job);
     until_gone(child);
+}
+
+#[test]
+fn a_stop_that_cannot_reach_the_command_shows_a_message() {
+    use std::io::{BufRead, BufReader};
+    // The command moves to the group of its child process, so its first group is gone.
+    let script = "my $child = fork; if (!$child) { sleep 60; exit } \
+                  setpgrp($child, $child); setpgrp(0, $child); \
+                  open F, '>ready'; print F \"$child\\n\"; close F; \
+                  for (1 .. 400) { last if -e 'go'; select(undef, undef, undef, 0.05) } \
+                  kill 'KILL', $child; waitpid($child, 0); exit 0";
+    let queue = Queue::new();
+    let mut job = queue.start(&["a job", "perl", "-e", script]);
+    queue.pid("ready");
+    let mut lines = BufReader::new(job.stderr.take().unwrap()).lines();
+    send(&job, Signal::TERM);
+    let message = "hilera: cannot stop the command: No such process. It can continue to run";
+    assert!(lines.any(|line| line.unwrap() == message));
+    fs::write(queue.path("go"), "").unwrap();
+    assert!(!lines.any(|line| line.unwrap() == message), "only once");
+    assert_eq!(code(job), Some(0));
 }
 
 #[test]

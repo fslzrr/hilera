@@ -47,6 +47,8 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
 #[derive(Debug)]
 pub struct Group {
     ids: Vec<Pid>,
+    /// Why the last group is missing.
+    lost: Option<Errno>,
     /// The user knows that the search for child processes failed.
     told: bool,
 }
@@ -102,8 +104,19 @@ impl Group {
     /// system can give their numbers to other processes.
     pub fn is_alive(&mut self) -> bool {
         self.ids
-            .retain(|group| test_kill_process_group(*group).is_ok());
+            .retain(|group| match test_kill_process_group(*group) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.lost = Some(error);
+                    false
+                }
+            });
         !self.ids.is_empty()
+    }
+
+    /// The error of the system for the last group that is gone.
+    pub fn lost(&self) -> Option<io::Error> {
+        self.lost.map(io::Error::from)
     }
 
     fn send(&self, signal: Signal) {
@@ -299,6 +312,7 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     let child = command.spawn()?;
     let group = Group {
         ids: vec![Pid::from_child(&child)],
+        lost: None,
         told: false,
     };
     Ok((child, group))

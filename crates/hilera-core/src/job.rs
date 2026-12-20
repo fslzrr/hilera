@@ -25,6 +25,9 @@ const REMIND: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(60);
 /// After a stop, how often the queue looks for new processes of the job.
 const WATCH: Duration = Duration::from_millis(200);
+/// How long a command can run after all its process groups are gone, before the user gets a message.
+/// In the normal case, its end arrives almost at once.
+const LOST: Duration = Duration::from_secs(5);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
 
@@ -159,11 +162,24 @@ fn until_ended(
 ) -> io::Result<(ExitStatus, bool)> {
     let mut stopped: Option<Instant> = None;
     let mut killed = false;
+    let mut lost: Option<Instant> = None;
+    let mut told = false;
     loop {
         let signal = match stopped {
             Some(since) if !killed => {
                 // A command that handles the stop can still start processes.
                 group.find_children();
+                if !told
+                    && let Some(error) = group.lost()
+                    && !group.is_alive()
+                    && lost.get_or_insert_with(Instant::now).elapsed() >= LOST
+                {
+                    say!(
+                        "cannot stop the command: {}. It can continue to run",
+                        reason(&error)
+                    );
+                    told = true;
+                }
                 if since.elapsed() >= grace {
                     killed = true;
                     group.kill();
