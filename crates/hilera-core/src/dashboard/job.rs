@@ -221,9 +221,38 @@ impl JobView {
     }
 }
 
+/// Words that bash or zsh do not read as a program at the start of a command. With quotes, they do.
+const KEYWORDS: [&str; 20] = [
+    "case",
+    "coproc",
+    "do",
+    "done",
+    "elif",
+    "else",
+    "end",
+    "esac",
+    "fi",
+    "for",
+    "foreach",
+    "function",
+    "if",
+    "nocorrect",
+    "repeat",
+    "select",
+    "then",
+    "time",
+    "until",
+    "while",
+];
+
 /// Joins the arguments, so that a shell reads the same arguments again.
 pub(super) fn shell_command(arguments: &[String]) -> String {
-    let words: Vec<_> = arguments.iter().map(|word| quoted(word)).collect();
+    let mut words: Vec<_> = arguments.iter().map(|word| quoted(word)).collect();
+    if let Some(program) = words.first_mut()
+        && KEYWORDS.contains(&&**program)
+    {
+        *program = format!("'{program}'").into();
+    }
     words.join(" ")
 }
 
@@ -276,6 +305,11 @@ pub(crate) mod tests {
         assert_eq!(shell_command(&plain), "sh /Users/a/run.sh --only=a,b");
         let script = words(&["sh", "-c", "echo a; b"]);
         assert_eq!(shell_command(&script), "sh -c 'echo a; b'");
+        // The program, and not the keyword of the shell.
+        let time = words(&["time", "-l", "time"]);
+        assert_eq!(shell_command(&time), "'time' -l time");
+        // zsh would replace this with the path of "ls".
+        assert_eq!(shell_command(&words(&["echo", "=ls"])), "echo '=ls'");
 
         let hard = words(&[
             "", "it's", "a  b", "$HOME", "~", "a\nb", "A=b", "é", r"\", "*",
