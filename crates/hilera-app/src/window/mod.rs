@@ -140,7 +140,7 @@ impl Render for MainWindow {
         let snapshot = live.snapshot.clone();
         let now = now();
 
-        let bar = title_bar::is_needed(window).then(|| title_bar::title_bar(theme));
+        let bar = title_bar::is_needed(window).then(|| title_bar::title_bar(theme, window, cx));
         let frame = div()
             .id("main")
             .track_focus(&self.focus)

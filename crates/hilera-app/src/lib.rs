@@ -174,7 +174,9 @@ fn show_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        // A smaller window has no space for the load chart and the name of the active job.
+        // A smaller window has no space for the load chart and the name of the active job. If the
+        // window draws its own title bar on Linux, the bar takes 36 pixels from the list of
+        // finished jobs.
         window_min_size: Some(size(px(900.), px(640.))),
         titlebar: Some(TitlebarOptions {
             title: Some(NAME.into()),

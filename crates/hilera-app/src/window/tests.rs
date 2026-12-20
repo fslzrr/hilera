@@ -518,6 +518,19 @@ fn the_window_draws_a_title_bar_only_if_the_desktop_does_not() {
     let close = cx.debug_bounds("close-window").unwrap();
     assert!(bar.contains(&close.center()));
 
+    // The test window panics if the app moves it, maximizes it or opens its menu.
+    let title = gpui::point(bar.center().x - px(100.), bar.center().y);
+    cx.simulate_click(title, Modifiers::default());
+    cx.simulate_mouse_move(title, None, Modifiers::default());
+    cx.simulate_event(MouseDownEvent {
+        button: gpui::MouseButton::Right,
+        position: close.center(),
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "a click without a drag does nothing");
+
     cx.simulate_click(close.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(
