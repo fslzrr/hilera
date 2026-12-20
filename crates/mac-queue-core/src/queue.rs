@@ -11,7 +11,7 @@ use crate::{Paths, events::now, reason, sys};
 /// as long as new normal jobs come.
 const MAX_WAIT: f64 = 20.0 * 60.0;
 
-/// The folder that all `mac-queue` processes share.
+/// The folder that all `hilera` processes share.
 ///
 /// - A ticket is a file for a waiting job. Its name is `<class>-<time>-<process>`. The class is 0 for
 ///   a normal job and 1 for a low job. The class and the time give the order.
@@ -38,7 +38,7 @@ impl Drop for Ticket {
 impl Queue {
     pub fn open(paths: Paths) -> Self {
         // If this fails, the first use of the folder reports it.
-        let _ = fs::create_dir(&paths.dir);
+        let _ = fs::create_dir_all(&paths.dir);
         Self { paths }
     }
 
@@ -93,7 +93,11 @@ impl Queue {
         let path = self.paths.dir.join(&id);
         // The ticket gets its real name after the lock. Nobody can then see it without a lock.
         let draft = self.paths.dir.join(format!("new-{pid}"));
-        let mut file = File::create(&draft)?;
+        // The usual cause is a sandbox that allows no writes there, so the message names the folder.
+        let mut file = File::create(&draft).map_err(|error| {
+            let dir = self.paths.dir.display();
+            io::Error::other(format!("cannot write to {dir}: {}", reason(&error)))
+        })?;
         file.lock()?;
         writeln!(file, "{name}")?;
         fs::rename(draft, &path)?;

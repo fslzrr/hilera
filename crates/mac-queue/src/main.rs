@@ -8,9 +8,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use mac_queue_core::{Entry, Job, Paths, Queue, reason, say, sys};
-
-const USE: &str = "Use: mac-queue [--low] \"<job>\" <command> [arguments]  |  mac-queue status  |  mac-queue cancel <job or process number>  |  mac-queue dashboard";
+use mac_queue_core::{Entry, Job, Paths, Queue, reason, say, sys, tool_name};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
@@ -41,7 +39,11 @@ fn main() -> ExitCode {
 }
 
 fn wrong_use() -> u8 {
-    let _ = writeln!(io::stderr(), "{USE}");
+    let tool = tool_name();
+    let _ = writeln!(
+        io::stderr(),
+        "Use: {tool} [--low] \"<job>\" <command> [arguments]  |  {tool} status  |  {tool} cancel <job or process number>  |  {tool} dashboard"
+    );
     2
 }
 

@@ -6,6 +6,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "hilera"
+path = "src/main.rs"
+
 [dependencies]
 mac-queue-core.workspace = true
 

@@ -23,12 +23,22 @@ pub fn reason(error: &std::io::Error) -> String {
     }
 }
 
+/// The name in the messages. Scripts and agents that call the old name `mac-queue` get the messages
+/// that they know.
+pub fn tool_name() -> &'static str {
+    let called = std::env::args_os().next().unwrap_or_default();
+    match std::path::Path::new(&called).file_name() {
+        Some(name) if name == "mac-queue" => "mac-queue",
+        _ => "hilera",
+    }
+}
+
 /// Prints a line for the user. A closed error output must not stop a job, so this ignores errors.
 #[macro_export]
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = std::io::stderr().write_all(format!("mac-queue: {}\n", format_args!($($arg)*)).as_bytes());
+        let _ = std::io::stderr().write_all(format!("{}: {}\n", $crate::tool_name(), format_args!($($arg)*)).as_bytes());
     }};
 }
 

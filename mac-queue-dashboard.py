@@ -4,11 +4,13 @@
 It only reads: the queue folder, the event log, the process list and the thread titles.
 The page is visible on this Mac only. The server stops 30 minutes after the last open page.
 """
-import collections, glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
+import collections, fcntl, glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DIR = os.environ.get("MAC_QUEUE_DIR", "/tmp/reprise-mac-queue")
-LOG = os.environ.get("MAC_QUEUE_LOG", os.path.expanduser("~/Library/Logs/reprise-mac-queue.jsonl"))
+# The same places as in crates/mac-queue-core/src/paths.rs. "mac-queue dashboard" sets both variables.
+DATA = os.path.expanduser("~/Library/Application Support/hilera")
+DIR = os.environ.get("MAC_QUEUE_DIR") or os.path.join(DATA, "queue")
+LOG = os.environ.get("MAC_QUEUE_LOG") or os.path.join(os.environ.get("MAC_QUEUE_DIR") or DATA, "events.jsonl")
 PORT = int(os.environ.get("MAC_QUEUE_PORT", "4177"))
 T3_DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,6 +53,20 @@ def alive(pid):
         return True
     except OSError:
         return False
+
+
+def is_queue(file, pid, table):
+    """Tells if this ticket, or the file "active", belongs to a live queue process. The folder of
+    hilera stays after a restart, and an old file can then have the number of another process. So
+    hilera holds a lock on its files. The Perl tool has no such lock."""
+    try:
+        with open(os.path.join(DIR, file)) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return alive(pid) and (pid not in table or re.match(r"\S*perl\S* .*mac-queue", table[pid][3]) is not None)
 
 
 def t3_title(thread):
@@ -204,7 +220,7 @@ def state():
     active, waiting, live = None, [], set()
 
     raw = read(os.path.join(DIR, "active")).split("\t", 2)
-    active_pid = int(raw[0]) if len(raw) == 3 and raw[0].isdigit() and alive(int(raw[0])) else None
+    active_pid = int(raw[0]) if len(raw) == 3 and raw[0].isdigit() and is_queue("active", int(raw[0]), table) else None
     if active_pid:
         known = [j for j in jobs.values() if j.get("pid") == active_pid and "ended" not in j
                  and abs(j.get("started", 0) - float(raw[1])) < 5]
@@ -223,7 +239,7 @@ def state():
         tickets = []
     for t in tickets:
         low, queued, pid = t.split("-")
-        if not alive(int(pid)) or int(pid) == active_pid:
+        if not is_queue(t, int(pid), table) or int(pid) == active_pid:
             continue
         job = jobs.get(t) or dict(inspect(int(pid)), name=read(os.path.join(DIR, t)), pid=int(pid),
                                   low=low == "1", queued=float(queued))
