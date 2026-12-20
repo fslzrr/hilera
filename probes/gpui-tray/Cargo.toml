@@ -1,0 +1,17 @@
+[package]
+name = "tray-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+# runtime_shaders: the build then does not need the Metal Toolchain of Xcode.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+# ksni: the tray icon on Linux then does not need GTK 3.
+tray-icon = { version = "=0.28.0", default-features = false, features = ["ksni"] }
+futures = "0.3"
+
+[profile.dev]
+debug = false
+incremental = false
