@@ -76,6 +76,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

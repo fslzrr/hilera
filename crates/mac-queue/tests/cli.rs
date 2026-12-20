@@ -258,6 +258,19 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
 }
 
 #[test]
+fn the_end_of_a_job_moves_old_events_to_another_file() {
+    let queue = Queue::new();
+    let old = "{\"event\":\"queued\",\"id\":\"0-1.000000-1\",\"t\":1}\n\
+               {\"event\":\"ended\",\"id\":\"0-1.000000-1\",\"t\":2}\n";
+    fs::write(queue.path("events.jsonl"), old).unwrap();
+    assert_eq!(queue.run(&["a job", "true"]).status.code(), Some(0));
+    let kinds: Vec<_> = queue.events().iter().map(|e| e["event"].clone()).collect();
+    assert_eq!(kinds, ["queued", "started", "ended"]);
+    let moved = fs::read_to_string(queue.path("events.1.jsonl")).unwrap();
+    assert!(moved.starts_with(old));
+}
+
+#[test]
 fn a_nested_call_does_not_wait() {
     let queue = Queue::new();
     let inner = env!("CARGO_BIN_EXE_mac-queue");

@@ -5,4 +5,7 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{Group, exit_code, on_stop, only_for_owner, process_exists, replace, start};
+pub use unix::{
+    FileId, Group, exit_code, file_id, is_own, on_stop, only_for_owner, process_exists, replace,
+    start,
+};

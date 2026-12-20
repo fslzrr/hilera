@@ -1,8 +1,8 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io,
     os::unix::{
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, ExitStatus},
@@ -12,7 +12,9 @@ use std::{
 
 use rustix::{
     io::{FdFlags, fcntl_setfd},
-    process::{Pid, Signal, kill_process_group, test_kill_process, test_kill_process_group},
+    process::{
+        Pid, Signal, geteuid, kill_process_group, test_kill_process, test_kill_process_group,
+    },
 };
 use signal_hook::{
     consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
@@ -92,4 +94,30 @@ pub fn process_exists(pid: i32) -> bool {
 /// Makes a new file readable for its owner only.
 pub fn only_for_owner(options: &mut OpenOptions) {
     options.mode(0o600);
+}
+
+/// The identity of a file. It stays the same if the file gets another name.
+pub type FileId = (u64, u64);
+
+pub fn file_id(metadata: &Metadata) -> FileId {
+    (metadata.dev(), metadata.ino())
+}
+
+/// Tells if the file belongs to the user of this process.
+pub fn is_own(metadata: &Metadata) -> bool {
+    metadata.uid() == geteuid().as_raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::metadata;
+
+    #[test]
+    fn a_file_of_another_user_is_not_own() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(is_own(&file.as_file().metadata().unwrap()));
+        // The main folder belongs to root.
+        assert_eq!(is_own(&metadata("/").unwrap()), geteuid().is_root());
+    }
 }
