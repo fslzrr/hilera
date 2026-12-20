@@ -8,7 +8,7 @@ mod lookup;
 mod text;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,6 +25,7 @@ use crate::{
     History, LoggedJob, Paths, Queue,
     events::now,
     queue::{ActiveJob, ticket_pid, ticket_start},
+    reason,
     sys::{self, Process},
 };
 use lookup::{FINISHED, LIVE, Lookup, Places};
@@ -44,13 +45,16 @@ pub struct Dashboard {
     shown: Option<(State, Instant)>,
     /// The folder of the active job. The home folder is not replaced.
     active_folder: String,
-    loads: VecDeque<LoadPoint>,
+    /// The log has a job without an end that does not wait or run, but its process still exists.
+    /// The next event of the job or the end of the process comes soon.
+    has_gap: bool,
     snapshot: Snapshot,
 }
 
-/// The files of the queue folder. If they change, the jobs changed.
+/// The state of the queue files. If it changes, the jobs changed.
 #[derive(Debug, Clone, PartialEq)]
 struct State {
+    log_error: Option<String>,
     active: Option<ActiveJob>,
     tickets: Vec<String>,
 }
@@ -68,12 +72,17 @@ pub struct Snapshot {
     /// The load of the last 30 minutes, from old to new. It starts with the first measurement.
     pub loads: Vec<LoadPoint>,
     pub cores: usize,
+    /// Why the event log cannot be read. The active and waiting jobs are still right, but facts can
+    /// be missing.
+    pub log_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Active {
     pub job: JobView,
-    /// `None` if the queue process of the job is gone or if nothing was measured yet.
+    /// False after "kill -9" of the queue process, while the command of the job still runs.
+    pub has_queue: bool,
+    /// `None` if `has_queue` is false or if nothing was measured yet.
     pub usage: Option<Usage>,
     pub steps: Vec<Step>,
 }
@@ -125,7 +134,7 @@ impl Dashboard {
             lookup: Lookup::new(home),
             shown: None,
             active_folder: String::new(),
-            loads: VecDeque::new(),
+            has_gap: false,
             snapshot: Snapshot {
                 cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
                 ..Snapshot::default()
@@ -140,22 +149,37 @@ impl Dashboard {
     /// Reads the queue files and the new lines of the log. It returns true if it made a new list of
     /// the jobs. If nothing changed, this is fast, so call it after each change of a file and also
     /// from time to time: after "kill -9" of a job, no file changes.
+    ///
+    /// It returns an error if it cannot read the queue folder. An error of the log is in the
+    /// snapshot, because the active and waiting jobs do not need the log.
     pub fn update_jobs(&mut self) -> io::Result<bool> {
-        let has_new_lines = self.history.refresh()?;
+        let log_error = match self.history.refresh() {
+            Ok(has_new_lines) => {
+                if has_new_lines {
+                    // This stays if the next step fails. The next call then shows the new lines.
+                    self.shown = None;
+                }
+                None
+            }
+            Err(error) => Some(reason(&error)),
+        };
         let mut state = State {
+            log_error,
             tickets: self.queue.tickets()?,
             // A job that starts writes "active" before it removes its ticket. So this reads "active"
             // after the tickets. It can see a job twice, but it cannot miss one.
             active: self.queue.active_job(),
         };
-        if let Some(active) = &state.active {
+        if let Some(active) = &state.active
+            && active.is_alive
+        {
             state
                 .tickets
                 .retain(|id| ticket_pid(id) != Some(active.pid));
         }
         let is_same =
             |(shown, read): &(State, Instant)| *shown == state && read.elapsed() < MAX_AGE;
-        if !has_new_lines && self.shown.as_ref().is_some_and(is_same) {
+        if !self.has_gap && self.shown.as_ref().is_some_and(is_same) {
             return Ok(false);
         }
         self.read_jobs(&state, now());
@@ -176,28 +200,41 @@ impl Dashboard {
             .chain(&waiting)
             .map(|job| job.id.as_str())
             .collect();
+        let mut has_gap = false;
         let finished = self.history.jobs().iter().filter(|job| {
             let last = job.ended.map_or(job.queued, |end| end.time);
+            if last <= now - KEEP || live.contains(job.id.as_str()) {
+                return false;
+            }
             // A job without an end can be between two files at this moment. If its process is gone,
             // the job was killed.
             let is_over = job.ended.is_some() || !job.pid.is_some_and(sys::process_exists);
-            last > now - KEEP && is_over && !live.contains(job.id.as_str())
+            has_gap |= !is_over;
+            is_over
         });
         let mut finished: Vec<_> = finished
             .map(|job| view(job, &mut self.lookup, FINISHED))
             .collect();
+        self.has_gap = has_gap;
         finished.sort_by(|a, b| b.last_time().total_cmp(&a.last_time()));
 
         self.active_folder = active
             .as_ref()
             .map_or_else(String::new, |job| self.folder(job));
+        self.snapshot.log_error = state.log_error.clone();
+        let has_queue = state.active.as_ref().is_some_and(|active| active.is_alive);
         let old = self.snapshot.active.take();
         self.snapshot.active = active.map(|job| {
             let job = self.with_live_facts(job, &finished);
             // The next measurement brings new values.
             let old = old.filter(|old| old.job.id == job.id);
             let (usage, steps) = old.map_or((None, Vec::new()), |old| (old.usage, old.steps));
-            Active { job, usage, steps }
+            Active {
+                job,
+                has_queue,
+                usage: usage.filter(|_| has_queue),
+                steps,
+            }
         });
         self.snapshot.waiting = waiting
             .into_iter()
@@ -280,16 +317,11 @@ impl Dashboard {
     pub fn measure(&mut self) {
         let now = now();
         if let Some(load) = sys::load() {
-            self.loads.push_back(LoadPoint { time: now, load });
+            self.snapshot.loads.push(LoadPoint { time: now, load });
         }
-        while self
-            .loads
-            .front()
-            .is_some_and(|p| p.time < now - load::SPAN)
-        {
-            self.loads.pop_front();
-        }
-        self.snapshot.loads = self.loads.iter().copied().collect();
+        // After a change of the clock, a point can be in the future.
+        let is_good = |point: &LoadPoint| (now - load::SPAN..=now).contains(&point.time);
+        self.snapshot.loads.retain(is_good);
 
         // If "ps" fails, the old values stay.
         if let Ok(processes) = sys::processes() {
@@ -302,7 +334,13 @@ impl Dashboard {
     }
 
     fn use_processes(&mut self, processes: &[Process]) {
-        let active_pid = self.snapshot.active.as_ref().and_then(|a| a.job.pid);
+        let active = self.snapshot.active.as_ref();
+        let active_pid = active.filter(|a| a.has_queue).and_then(|a| a.job.pid);
+        // After "kill -9" of the queue process, nothing connects the processes of the job with it.
+        // The folder is the only sign that a build belongs to the job.
+        let orphan_folder = active
+            .filter(|a| !a.has_queue && !self.active_folder.is_empty())
+            .map(|_| PathBuf::from(&self.active_folder));
         let members = active_pid.map_or_else(HashSet::new, |pid| family(processes, pid));
         if let Some(active) = &mut self.snapshot.active {
             let members = processes.iter().filter(|p| members.contains(&p.pid));
@@ -320,13 +358,17 @@ impl Dashboard {
         self.snapshot.outside = processes
             .iter()
             .filter(|process| is_build(&process.command) && !members.contains(&process.pid))
-            .map(|process| {
+            .filter_map(|process| {
                 let Places { folder, session } = self.lookup.places(process.pid, &process.command);
-                Outside {
+                let is_of_orphan = |orphan: &PathBuf| Path::new(&folder).starts_with(orphan);
+                if orphan_folder.as_ref().is_some_and(is_of_orphan) {
+                    return None;
+                }
+                Some(Outside {
                     pid: process.pid,
                     folder: self.lookup.short(&folder),
                     thread: self.lookup.thread("", &session, LIVE),
-                }
+                })
             })
             .collect();
     }
@@ -469,7 +511,8 @@ mod tests {
                 dir: dir.path().into(),
                 log: dir.path().join("events.jsonl"),
             };
-            let home = dir.path().join("home");
+            // On macOS, the temporary folder is behind a link. The system gives the real path.
+            let home = dir.path().canonicalize().unwrap().join("home");
             Self {
                 dashboard: Dashboard::with_home(paths, home),
                 dir,
@@ -484,7 +527,7 @@ mod tests {
         }
 
         fn queued(&self, id: &str, name: &str, pid: i32, time: f64) {
-            let folder = self.dir.path().join("home/work");
+            let folder = self.dir.path().canonicalize().unwrap().join("home/work");
             self.log(json!({
                 "event": "queued", "id": id, "t": time, "pid": pid, "name": name, "low": 0,
                 "cwd": folder, "command": ["sh", folder.join("run.sh")], "thread": "",
@@ -650,7 +693,7 @@ mod tests {
         let _guard = crate::test_guard::starts_processes();
         let mut test = Test::new();
         test.queued("now", "a job", 7, now());
-        let _files = test.active(7, now(), "a job");
+        let files = test.active(7, now(), "a job");
         test.update();
         let processes = [
             process(1, 0, "init"),
@@ -668,10 +711,107 @@ mod tests {
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
         assert_eq!(outside, [20]);
 
-        // The queue process was killed, but the command still runs.
-        test.dashboard.use_processes(&processes[2..]);
-        let active = test.dashboard.snapshot().active.as_ref().unwrap();
-        assert_eq!(active.usage, None);
+        // The queue process was killed, but the command still runs. The log has no event for it.
+        let [active, _lock] = files;
+        active.unlock().unwrap();
+        let builds = ["home/work/app", "home/other"].map(|folder| {
+            let folder = test.dir.path().canonicalize().unwrap().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let mut build = Command::new("sleep");
+            build.arg("60").current_dir(folder).spawn().unwrap()
+        });
+        let table: Vec<_> = builds
+            .iter()
+            .map(|build| process(build.id() as i32, 1, "xcodebuild test"))
+            .collect();
+        test.update();
+        test.dashboard.use_processes(&table);
+        let snapshot = test.dashboard.snapshot();
+        let active = snapshot.active.as_ref().unwrap();
+        assert_eq!((active.has_queue, active.usage), (false, None));
+        let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
+        assert_eq!(
+            outside,
+            [table[1].pid],
+            "only the build in the other folder"
+        );
+        for mut build in builds {
+            build.kill().unwrap();
+            build.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_error_of_the_queue_folder_does_not_hide_new_lines() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        test.update();
+        test.ran("one", "one", now() - 50.0, 5.0, 0);
+        let dir = std::mem::replace(
+            &mut test.dashboard.queue.paths.dir,
+            "/does/not/exist".into(),
+        );
+        assert!(test.dashboard.update_jobs().is_err());
+        test.dashboard.queue.paths.dir = dir;
+        assert_eq!(names(&*test.update().finished), ["one"]);
+    }
+
+    #[test]
+    fn the_live_jobs_do_not_need_the_log() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let log = test.dir.path().join("events.jsonl");
+        fs::write(&log, "").unwrap();
+        // A file is not a folder, so the system gives an error for this path.
+        test.dashboard.history = History::new(log.join("events.jsonl"));
+        let (_, _ticket) = test.ticket(0, 5.0, 11, "waits");
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), ["waits"]);
+        assert!(snapshot.log_error.is_some());
+        assert!(!test.dashboard.update_jobs().unwrap(), "the same error");
+        test.dashboard.history = History::new(log);
+        assert_eq!(test.update().log_error, None);
+    }
+
+    #[test]
+    fn a_killed_job_comes_when_its_process_is_gone() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let mut killed = Command::new("sleep").arg("60").spawn().unwrap();
+        test.queued("killed", "killed", killed.id() as i32, now());
+        // The lock is free, but the process is not gone yet.
+        assert_eq!(names(&*test.update().finished), [""; 0]);
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        assert_eq!(names(&*test.update().finished), ["killed"]);
+        assert!(!test.dashboard.update_jobs().unwrap());
+    }
+
+    #[test]
+    fn a_new_job_can_have_the_process_number_of_a_killed_job() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let [active, _lock] = test.active(11, now(), "killed");
+        active.unlock().unwrap();
+        let _ticket = test.ticket(0, 5.0, 11, "new");
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), ["new"]);
+        assert!(!snapshot.active.as_ref().unwrap().has_queue);
+    }
+
+    #[test]
+    fn the_load_has_only_the_last_30_minutes() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let time = now();
+        // The clock went back, so the first point is in the future.
+        let times = [time + 99.0, time - LOAD_SPAN - 9.0, time - 60.0];
+        let points = times.map(|time| LoadPoint { time, load: 1.0 });
+        test.dashboard.snapshot.loads = points.into();
+        test.dashboard.measure();
+        let loads = &test.dashboard.snapshot().loads;
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0], points[2]);
     }
 
     #[test]

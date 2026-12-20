@@ -364,6 +364,10 @@ pub fn exit_code(status: ExitStatus) -> u8 {
 }
 
 pub fn process_exists(pid: i32) -> bool {
+    // A damaged line of the log can have such a number. For the system, it means a process group.
+    if pid < 1 {
+        return false;
+    }
     // PERM means that the process exists and belongs to another user.
     Pid::from_raw(pid)
         .is_some_and(|pid| matches!(test_kill_process(pid), Ok(()) | Err(Errno::PERM)))
@@ -408,6 +412,14 @@ mod tests {
         assert!(own.memory > 100_000, "{own:?}");
         assert!(own.command.contains("hilera_core"), "{own:?}");
         assert!(all.iter().any(|process| process.pid == own.parent));
+    }
+
+    #[test]
+    fn only_positive_numbers_are_processes() {
+        assert!(process_exists(std::process::id() as i32));
+        for pid in [0, -1, i32::MIN, i32::MAX] {
+            assert!(!process_exists(pid), "{pid}");
+        }
     }
 
     #[test]
