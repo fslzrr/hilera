@@ -77,7 +77,10 @@ pub fn write(log: &Path, mut event: Value) {
 /// stays. This function copies such late lines to the new log.
 pub(crate) fn move_old(log: &Path, now: f64) -> io::Result<Option<PathBuf>> {
     // This comes before the open, because the open of a named pipe can wait forever.
-    if !fs::metadata(log)?.is_file() {
+    let found = fs::metadata(log)?;
+    // The new log belongs to the user of this process. After a move by "sudo mac-queue", the jobs of
+    // the normal user could not write to it. So only a job of the owner moves events.
+    if !found.is_file() || !sys::is_own(&found) {
         return Ok(None);
     }
     let mut old = File::open(log)?;
@@ -106,6 +109,7 @@ pub(crate) fn move_old(log: &Path, now: f64) -> io::Result<Option<PathBuf>> {
     new.try_lock()?;
     // A killed process can leave a draft.
     new.set_len(0)?;
+    new.set_permissions(found.permissions())?;
     new.write_all(&recent)?;
     new.sync_all()?;
 
@@ -186,6 +190,8 @@ fn link_archive(log: &Path) -> io::Result<PathBuf> {
         let archive = with_suffix(log, &number.to_string());
         match fs::hard_link(log, &archive) {
             Ok(()) => return Ok(archive),
+            // A process that was killed before the rename already gave the log this name.
+            Err(_) if is_same(log, &archive) => return Ok(archive),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
             Err(error) => return Err(error),
         }
@@ -202,6 +208,11 @@ fn with_suffix(log: &Path, word: &str) -> PathBuf {
         name.push(extension);
     }
     log.with_file_name(name)
+}
+
+fn is_same(one: &Path, other: &Path) -> bool {
+    let id = |path| fs::metadata(path).map(|found| sys::file_id(&found));
+    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
 }
 
 fn is_at(file: &File, path: &Path) -> io::Result<bool> {
@@ -300,6 +311,32 @@ mod tests {
         assert_eq!(third, first, "the free number is in use again");
         assert!(modified(&third) > modified(&second));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_move_after_a_killed_move_uses_the_same_old_file() {
+        let (dir, path) = log(&line("queued", "old", 15.0));
+        // The state after a kill between the link and the rename.
+        link_archive(&path).unwrap();
+        fs::write(with_suffix(&path, "new"), "a draft that is not complete").unwrap();
+        let archive = move_old(&path, NOW).unwrap().unwrap();
+        assert!(archive.ends_with("events.1.jsonl"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_keeps_the_permissions_of_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = log(&line("queued", "old", 15.0));
+        for mode in [0o644, 0o600] {
+            fs::write(&path, line("queued", "old", 15.0)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            move_old(&path, NOW).unwrap().unwrap();
+            let found = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(found & 0o777, mode);
+        }
     }
 
     #[cfg(unix)]

@@ -6,5 +6,6 @@
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    FileId, Group, exit_code, file_id, on_stop, only_for_owner, process_exists, replace, start,
+    FileId, Group, exit_code, file_id, is_own, on_stop, only_for_owner, process_exists, replace,
+    start,
 };

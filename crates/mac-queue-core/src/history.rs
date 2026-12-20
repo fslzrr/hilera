@@ -81,16 +81,18 @@ impl History {
     /// Reads the new lines of the log. It returns true if there was something new. If the log is
     /// another file than before, for example after a move of old events, this reads all of it.
     ///
-    /// A damaged line is ignored. A log that does not exist is the same as an empty log.
+    /// A damaged line is ignored. A log that does not exist or is not a normal file is the same as an
+    /// empty log.
     pub fn refresh(&mut self) -> io::Result<bool> {
         let found = match fs::metadata(&self.log) {
-            Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(found) if found.is_file() => found,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            // The open of a named pipe can wait forever, so this does not open it.
+            _ => {
                 let changed = self.open.is_some();
                 self.clear();
                 return Ok(changed);
             }
-            Err(error) => return Err(error),
         };
         let is_same = |open: &Open| open.id == sys::file_id(&found) && open.read <= found.len();
         let mut changed = false;
@@ -382,6 +384,21 @@ mod tests {
         fs::remove_file(log.path()).unwrap();
         assert!(history.refresh().unwrap());
         assert!(history.jobs().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_as_the_log_does_not_block() {
+        let log = Log::new();
+        let made = std::process::Command::new("mkfifo")
+            .arg(log.path())
+            .status();
+        assert!(made.unwrap().success());
+        let mut history = History::new(log.path());
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(history.refresh().unwrap()));
+        let changed = result.recv_timeout(Duration::from_secs(10));
+        assert!(!changed.expect("the refresh does not wait"));
     }
 
     #[test]
