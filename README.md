@@ -52,7 +52,7 @@ mv hilera.new hilera
 
 The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. A pull of the repository does not update `hilera`.
 
-On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, build with `--no-default-features`. This program has no window and does not need these packages.
+On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, build with `--no-default-features`. This program has no window and does not need these packages.
 
 To keep a way back, copy `hilera` to another name before you replace it. To go back, copy that file to `hilera.new` and run the `mv` command.
 
