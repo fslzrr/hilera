@@ -538,11 +538,11 @@ mod tests {
             test.ran(&id, "FER-1 build", start - 900.0 + n as f64, seconds, 0);
         }
         // A lost job had the same process number.
-        test.queued("lost", "FER-1 build", 7, start - 5000.0);
+        test.queued("lost", "FER-1 build", GONE, start - 5000.0);
         test.log(json!({"event": "started", "id": "lost", "t": start - 5000.0}));
-        test.queued("now", "FER-1 build", 7, start - 10.0);
+        test.queued("now", "FER-1 build", GONE, start - 10.0);
         test.log(json!({"event": "started", "id": "now", "t": start}));
-        let _files = test.active(7, start, "FER-1 build");
+        let _files = test.active(GONE, start, "FER-1 build");
 
         let snapshot = test.update();
         let job = &snapshot.active.as_ref().unwrap().job;
