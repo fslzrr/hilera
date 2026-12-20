@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process,
 };
@@ -25,8 +25,11 @@ pub struct Queue {
 /// The content of the file `active`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActiveJob {
-    /// The number of the `hilera` process. That process can be gone after "kill -9".
+    /// The number of the `hilera` process.
     pub pid: i32,
+    /// False after "kill -9" of that process, while its command still runs. The number can then
+    /// belong to another process.
+    pub is_alive: bool,
     /// The start, in seconds since 1970.
     pub since: f64,
     pub name: String,
@@ -65,10 +68,14 @@ impl Queue {
     }
 
     pub(crate) fn active_job(&self) -> Option<ActiveJob> {
-        let text = self.read("active");
-        let mut parts = text.splitn(3, '\t');
+        let mut file = File::open(self.paths.dir.join("active")).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut parts = text.trim_end_matches('\n').splitn(3, '\t');
         let active = ActiveJob {
             pid: parts.next()?.parse().ok()?,
+            is_alive: is_locked(&file),
             since: parts.next()?.parse().ok()?,
             name: parts.next()?.to_string(),
         };

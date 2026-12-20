@@ -69,6 +69,11 @@ impl Lookup {
         }
         let key = (thread.to_string(), session.to_string());
         let home = &self.home;
+        // A locked database gives no title either, so an empty answer gets a new search soon.
+        let max_age = |found: &Option<Thread>| match found {
+            Some(_) => max_age,
+            None => max_age.min(LIVE),
+        };
         self.threads.get(key, max_age, || {
             let found = |title: Option<String>, app| title.map(|title| Thread { title, app });
             found(t3_title(home, thread), "T3 Code")
@@ -77,29 +82,37 @@ impl Lookup {
     }
 
     pub fn branch(&mut self, folder: &str) -> Option<String> {
-        self.branches.get(folder.to_string(), LIVE, || {
-            if !Path::new(folder).is_dir() {
-                return None;
-            }
-            let mut git = Command::new("git");
-            git.args(["-C", folder, "branch", "--show-current"]);
-            let (_, branch) = sys::output(&mut git).ok()?;
-            Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
-        })
+        self.branches.get(
+            folder.to_string(),
+            |_| LIVE,
+            || {
+                if !Path::new(folder).is_dir() {
+                    return None;
+                }
+                let mut git = Command::new("git");
+                git.args(["-C", folder, "branch", "--show-current"]);
+                let (_, branch) = sys::output(&mut git).ok()?;
+                Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())
+            },
+        )
     }
 
     /// `name` is the name or the command of the process. The system can give the number of a process
     /// to another process later, and the name then tells them apart.
     pub fn places(&mut self, pid: i32, name: &str) -> Places {
-        self.places.get((pid, name.to_string()), MAX_AGE, || {
-            let OpenFiles { folder, outputs } = sys::open_files(pid);
-            let session = [&folder].into_iter().chain(&outputs);
-            let session = session.filter_map(|path| session_in(path)).next_back();
-            Places {
-                session: session.unwrap_or_default().to_string(),
-                folder,
-            }
-        })
+        self.places.get(
+            (pid, name.to_string()),
+            |_| MAX_AGE,
+            || {
+                let OpenFiles { folder, outputs } = sys::open_files(pid);
+                let session = [&folder].into_iter().chain(&outputs);
+                let session = session.filter_map(|path| session_in(path)).next_back();
+                Places {
+                    session: session.unwrap_or_default().to_string(),
+                    folder,
+                }
+            },
+        )
     }
 }
 
@@ -172,9 +185,10 @@ impl<K: Hash + Eq, V: Clone> Cache<K, V> {
         Self(HashMap::new())
     }
 
-    fn get(&mut self, key: K, max_age: Duration, find: impl FnOnce() -> V) -> V {
+    /// Gives the known answer, or finds a new one. `max_age` tells how long an answer is good.
+    fn get(&mut self, key: K, max_age: impl Fn(&V) -> Duration, find: impl FnOnce() -> V) -> V {
         if let Some((found, value)) = self.0.get(&key)
-            && found.elapsed() < max_age
+            && found.elapsed() < max_age(value)
         {
             return value.clone();
         }
@@ -270,8 +284,31 @@ mod tests {
     #[test]
     fn an_old_answer_is_not_used() {
         let mut cache = Cache::new();
-        assert_eq!(cache.get("a", LIVE, || 1), 1);
-        assert_eq!(cache.get("a", LIVE, || 2), 1);
-        assert_eq!(cache.get("a", Duration::ZERO, || 3), 3);
+        assert_eq!(cache.get("a", |_| LIVE, || 1), 1);
+        assert_eq!(cache.get("a", |_| LIVE, || 2), 1);
+        assert_eq!(cache.get("a", |_| Duration::ZERO, || 3), 3);
+    }
+
+    #[test]
+    fn a_search_without_a_title_is_repeated_soon() {
+        let home = tempfile::tempdir().unwrap();
+        let mut lookup = Lookup::new(home.path().into());
+        assert_eq!(lookup.thread("", SESSION, FINISHED), None);
+        let project = home.path().join(".claude/projects/a");
+        fs::create_dir_all(&project).unwrap();
+        let line = r#"{"type":"ai-title","aiTitle":"new"}"#;
+        fs::write(project.join(format!("{SESSION}.jsonl")), line).unwrap();
+        let mut title_after = |age: Duration| {
+            for (found, _) in lookup.threads.0.values_mut() {
+                *found = Instant::now().checked_sub(age).unwrap();
+            }
+            let thread = lookup.thread("", SESSION, FINISHED);
+            thread.map(|thread| thread.title)
+        };
+        assert_eq!(title_after(LIVE / 2), None);
+        assert_eq!(title_after(LIVE).as_deref(), Some("new"));
+        fs::remove_dir_all(&project).unwrap();
+        assert_eq!(title_after(LIVE).as_deref(), Some("new"), "a title stays");
+        assert_eq!(title_after(FINISHED), None);
     }
 }
