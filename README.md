@@ -1,29 +1,29 @@
-# mac-queue
+# hilera
 
-`mac-queue` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
+`hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
 
-The new name of the tool is `hilera`. Both commands start the same program and use the same queue. The messages start with the name that you call.
+The old name of the tool is `mac-queue`. Both commands start the same program and use the same queue. The messages start with the name that you call. "Old paths" has the paths with the old name that must continue to work.
 
 ## Use
 
 ```sh
-mac-queue "<ticket and purpose>" <command> [arguments]
-mac-queue --low "<job>" <command>   # goes after the normal jobs
-mac-queue status                    # shows the active job and the waiting jobs
-mac-queue cancel "<job>"            # stops a waiting or active job
-mac-queue dashboard                 # opens http://127.0.0.1:4177/
+hilera "<ticket and purpose>" <command> [arguments]
+hilera --low "<job>" <command>   # goes after the normal jobs
+hilera status                    # shows the active job and the waiting jobs
+hilera cancel "<job>"            # stops a waiting or active job
+hilera dashboard                 # opens http://127.0.0.1:4177/
 ```
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
 
 ## Files
 
-- `mac-queue`: a link to `hilera`. Scripts and agents call this path, so it must continue to work.
 - `hilera`: the program that this Mac uses. It is not in git. "Install" tells you how to build it.
+- `mac-queue`: a link to `hilera`. Scripts and agents call this path, so it must continue to work.
 - `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `mac-queue-dashboard.html`: the live page.
-- `crates/mac-queue`: the command-line tool in Rust.
-- `crates/mac-queue-core`: the Rust library that the command-line tool and the later app share.
+- `crates/hilera`: the command-line tool in Rust.
+- `crates/hilera-core`: the Rust library that the command-line tool and the later app share.
 - `mac-queue.pl`: the old queue (Perl). It is only for the way back.
 - `switch-queue.py`: the switch between `hilera` and the Perl tool.
 - `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
@@ -32,7 +32,7 @@ The first four files must stay in the same folder.
 
 ## Install
 
-If `hilera` is missing, or if you want a new version, run these commands in the main folder of the repository:
+If `hilera` is missing, or if you want a new version, run these commands in `~/Development/hilera`, the main folder of the repository:
 
 ```sh
 cargo build --release --locked
@@ -107,7 +107,7 @@ The differences from the Perl tool also include these points:
 - After `kill -9` of the active queue process, the next job waits until the old command and its child processes end. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
-The code that differs per operating system is in `crates/mac-queue-core/src/sys`.
+The code that differs per operating system is in `crates/hilera-core/src/sys`.
 
 ## Rust checks
 
@@ -143,6 +143,13 @@ At the end of a job, the queue moves old events if the log has a job from more t
 
 To test a change without the real queue, set `MAC_QUEUE_DIR` to an empty folder. The event log then goes into that folder too.
 
-## Old location
+## Old paths
 
-The folder `~/Development/reprise-docs/claude/tools` has links to `mac-queue` and to the two files of the dashboard. Some agents and scripts, for example renders, still use that path. The scripts `check-before-push.sh`, `sim-run.sh` and `light-tests.sh` are specific to Reprise and stay there.
+Scripts and agents, for example in Reprise, call the queue by paths with the old name. Do not remove these links:
+
+- `~/Development/mac-queue` is a link to `~/Development/hilera`, the main folder of the repository. Scripts call `~/Development/mac-queue/mac-queue`.
+- `~/Development/reprise-docs/claude/tools` has links to `mac-queue` and to the two files of the dashboard.
+
+The command `hilera` is also a link: `~/.local/bin/hilera` starts the program in `~/Development/hilera`.
+
+The scripts `check-before-push.sh`, `sim-run.sh` and `light-tests.sh` are specific to Reprise and stay in `~/Development/reprise-docs/claude/tools`.

@@ -10,7 +10,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-mac-queue-core = { path = "crates/mac-queue-core" }
+hilera-core = { path = "crates/hilera-core" }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde_json = "1"
 signal-hook = "0.4"

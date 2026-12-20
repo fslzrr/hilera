@@ -1,7 +1,7 @@
 # The one binary that the user installs. The app joins it later as an optional dependency behind a
 # Cargo feature. A build without that feature must not link GPUI, so that it starts on a server.
 [package]
-name = "mac-queue"
+name = "hilera"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -11,7 +11,7 @@ name = "hilera"
 path = "src/main.rs"
 
 [dependencies]
-mac-queue-core.workspace = true
+hilera-core.workspace = true
 
 [dev-dependencies]
 rustix.workspace = true

@@ -657,9 +657,13 @@ fn a_terminal_stop_reaches_the_job() {
 #[test]
 fn the_old_name_works_through_links_and_keeps_its_messages() {
     let queue = Queue::new();
-    // As on the Mac: a link in another folder, to the link "mac-queue", to the program.
-    let old = queue.path("mac-queue");
-    symlink(env!("CARGO_BIN_EXE_hilera"), &old).unwrap();
+    // As on the Mac: a link in another folder, to the old folder, which is a link to the new folder.
+    // Its file "mac-queue" is a link to the program.
+    let checkout = queue.path("hilera");
+    fs::create_dir(&checkout).unwrap();
+    symlink(env!("CARGO_BIN_EXE_hilera"), checkout.join("mac-queue")).unwrap();
+    symlink("hilera", queue.path("mac-queue")).unwrap();
+    let old = queue.path("mac-queue/mac-queue");
     let folder = queue.path("tools");
     fs::create_dir(&folder).unwrap();
     let link = folder.join("mac-queue");

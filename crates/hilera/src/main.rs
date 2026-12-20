@@ -8,7 +8,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use mac_queue_core::{Entry, Job, Paths, Queue, reason, say, sys, tool_name};
+use hilera_core::{Entry, Job, Paths, Queue, reason, say, sys, tool_name};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
