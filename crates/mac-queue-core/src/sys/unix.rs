@@ -1,18 +1,25 @@
 use std::{
-    fs::{File, OpenOptions},
+    env,
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
     io,
     os::unix::{
+        ffi::OsStrExt,
         fs::OpenOptionsExt,
         process::{CommandExt, ExitStatusExt},
     },
+    path::Path,
     process::{Child, Command, ExitStatus},
     sync::Arc,
     thread,
 };
 
 use rustix::{
-    io::{FdFlags, fcntl_setfd},
-    process::{Pid, Signal, kill_process_group, test_kill_process, test_kill_process_group},
+    fs::{Access, access},
+    io::{Errno, FdFlags, fcntl_setfd},
+    process::{
+        Pid, Signal, kill_process, kill_process_group, test_kill_process, test_kill_process_group,
+    },
 };
 use signal_hook::{
     consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
@@ -66,6 +73,45 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     Ok((child, group))
 }
 
+/// Makes sure that a command exists and that this user can run it. It looks in the same places as
+/// the system: in `PATH`, or only at the given path if the name contains a "/".
+pub fn can_run(program: &OsStr) -> io::Result<()> {
+    if program.is_empty() {
+        return Err(Errno::NOENT.into());
+    }
+    if program.as_bytes().contains(&b'/') {
+        return can_run_file(Path::new(program));
+    }
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut result = Err(Errno::NOENT.into());
+    // An empty entry is the current folder. The empty path joins to the plain name, which is right.
+    for dir in env::split_paths(&path) {
+        match can_run_file(&dir.join(program)) {
+            Ok(()) => return Ok(()),
+            // The file exists, so this error says more than "No such file".
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => result = Err(error),
+            Err(_) => {}
+        }
+    }
+    result
+}
+
+fn can_run_file(path: &Path) -> io::Result<()> {
+    // A folder also has the permission to "run", but it is not a command.
+    if !fs::metadata(path)?.is_file() {
+        return Err(Errno::ACCESS.into());
+    }
+    Ok(access(path, Access::EXEC_OK)?)
+}
+
+/// Asks one process to stop. It is not an error if the process is already gone.
+pub fn stop(pid: i32) -> io::Result<()> {
+    match Pid::from_raw(pid).map(|pid| kill_process(pid, Signal::TERM)) {
+        Some(Err(error)) if error != Errno::SRCH => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Runs the command in place of this process. It returns only if the command cannot start.
 pub fn replace(command: &mut Command) -> io::Error {
     command.exec()
@@ -81,12 +127,8 @@ pub fn exit_code(status: ExitStatus) -> u8 {
 
 pub fn process_exists(pid: i32) -> bool {
     // PERM means that the process exists and belongs to another user.
-    Pid::from_raw(pid).is_some_and(|pid| {
-        matches!(
-            test_kill_process(pid),
-            Ok(()) | Err(rustix::io::Errno::PERM)
-        )
-    })
+    Pid::from_raw(pid)
+        .is_some_and(|pid| matches!(test_kill_process(pid), Ok(()) | Err(Errno::PERM)))
 }
 
 /// Makes a new file readable for its owner only.

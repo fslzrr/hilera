@@ -1,11 +1,13 @@
 //! The code that the command-line tool and the app share.
 
+mod cancel;
 mod events;
 mod job;
 mod paths;
 mod queue;
 pub mod sys;
 
+pub use cancel::Entry;
 pub use job::Job;
 pub use paths::Paths;
 pub use queue::Queue;

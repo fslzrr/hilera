@@ -18,7 +18,7 @@ To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, bec
 - `mac-queue`: the queue (Perl).
 - `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `mac-queue-dashboard.html`: the live page.
-- `crates/mac-queue`: the command-line tool in Rust. It has the same commands, messages and exit codes as the Perl tool, but it is not in use yet.
+- `crates/mac-queue`: the command-line tool in Rust. It has the commands, messages and exit codes of the Perl tool, and a `cancel` command. It is not in use yet.
 - `crates/mac-queue-core`: the Rust library that the command-line tool and the later app share.
 - `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
 
@@ -28,8 +28,19 @@ The first three files are the queue that is in use. They must stay in the same f
 
 To try the Rust version, set `MAC_QUEUE_DIR` to an empty folder and start `cargo run -- "<job>" <command>`. Both versions use the same files. If they share a folder, one job still runs at a time, but the order between the two versions is not kept.
 
+To cancel a waiting or active job, give its name or the process number of its `mac-queue` process:
+
+```sh
+cargo run -- cancel "<job>"
+```
+
+The command returns when the job and all its child processes ended. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find jobs of the Perl tool, or a command that still runs after `kill -9` of its `mac-queue` process.
+
 The Rust version is different in these points:
 
+- Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job.
+- If a command still runs 60 seconds after a stop signal, the queue ends it by force. Child processes that still run after the command ends get 60 more seconds.
+- `cancel` cannot be the name of a job, unless `--low` comes before it.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
 - After `kill -9` of the active `mac-queue` process, the next job waits until the old command and its child processes end. To find these processes, use `lsof /tmp/reprise-mac-queue/lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
