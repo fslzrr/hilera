@@ -680,7 +680,7 @@ fn the_old_name_works_through_links_and_keeps_its_messages() {
     let run = |args: &[&str]| {
         let mut command = Command::new(&link);
         command.args(args).env("HILERA_DIR", queue.0.path());
-        for name in HELD {
+        for name in ["HILERA_LOG", "MAC_QUEUE_LOG"].into_iter().chain(HELD) {
             command.env_remove(name);
         }
         stderr(&command.output().unwrap())
@@ -717,13 +717,27 @@ fn a_nested_call_works_between_versions_with_the_old_and_the_new_name() {
     // One name is enough. A job of the old version has only the old name.
     let queue = Queue::new();
     let blocker = queue.start_blocker();
-    for name in HELD {
-        let out = queue.command(&["inner", "true"]).env(name, "1").output();
-        assert_eq!(out.unwrap().status.code(), Some(0), "{name}");
-    }
-    assert_eq!(queue.status(), "active: blocker (0 min)\n");
+    let mut calls = HELD.map(|name| {
+        let call = queue.command(&["inner", "true"]).env(name, "1").spawn();
+        (name, call.unwrap())
+    });
+    let began = Instant::now();
+    let ended = calls.each_mut().map(|(name, call)| {
+        while call.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(10) {
+            sleep(Duration::from_millis(20));
+        }
+        (
+            *name,
+            call.try_wait().unwrap().and_then(|status| status.code()),
+        )
+    });
+    // The blocker ends before the test can fail, so that no process stays.
     fs::write(queue.path("go"), "").unwrap();
     assert_eq!(code(blocker), Some(0));
+    for (_, call) in calls {
+        code(call);
+    }
+    assert_eq!(ended, HELD.map(|name| (name, Some(0))), "a call waited");
 }
 
 #[test]

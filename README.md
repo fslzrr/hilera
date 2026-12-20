@@ -41,6 +41,8 @@ The `mv` command replaces the program in one step. Jobs that run or wait continu
 
 To keep a way back, copy `hilera` to another name before you replace it. To go back, copy that file to `hilera.new` and run the `mv` command.
 
+A program from before FER-262 ignores the `HILERA_*` variables. If you use it for a test with only `HILERA_DIR`, the job goes into the real queue. Until you install the new version, and after you go back to an old one, set `MAC_QUEUE_DIR` too.
+
 ## Details
 
 To try a change, set `HILERA_DIR` to an empty folder and start `cargo run -- "<job>" <command>`.
