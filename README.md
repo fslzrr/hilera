@@ -60,6 +60,10 @@ The script waits for a moment without jobs. Then it does these steps:
 4. It waits for jobs that came to the old queue at the last moment.
 5. It opens the queue in `/tmp/reprise-mac-queue` and starts the dashboard again if it was open.
 
+Run the script in a terminal without a time limit. If something stops it in the middle, run the same command again. It then finishes the switch and puts the log files together.
+
+After this, git shows `mac-queue` as changed. Do not restore that file with git, because this also switches the tool, but without the locks. If it happened, run `./switch-queue.py hilera --wait` to repair it.
+
 To use `hilera` again, run `./switch-queue.py hilera --wait`. While the Perl tool is in use, do not call `hilera`, because its jobs then go into the other queue.
 
 The Perl tool must not use the folder of `hilera`. It looks only at the process number of a ticket. The folder stays after a restart, so an old ticket with the number of a new process can block the Perl tool. The Perl tool has a risk in `/tmp` too: macOS can delete its lock file after 3 days, and two jobs can then run together.
@@ -127,7 +131,7 @@ cargo test --workspace --locked --no-fail-fast
 
 On Linux, the data folder is `~/.local/state/hilera`. If `$XDG_STATE_HOME` is set, it replaces `~/.local/state`.
 
-If you change `MAC_QUEUE_DIR` while jobs run, two jobs can run at the same time. Each user has a separate queue. If `sudo` changes the home folder, a job that starts with `sudo hilera` uses another queue.
+If you change `MAC_QUEUE_DIR` while jobs run, two jobs can run at the same time. Each user has a separate queue. The variable `HOME` selects the queue. If a script or `sudo` changes `HOME`, its jobs use another queue.
 
 An agent in a sandbox needs permission to write to `~/Library/Application Support/hilera`. Without it, the job fails immediately with the message "cannot write to" and the folder. The Perl tool used `/tmp`, and many sandboxes permit that folder. On 2026-12-19, all agents that used this queue ran without a sandbox.
 

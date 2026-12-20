@@ -12,6 +12,9 @@ Options:
 
 Each tool has its own folder, so jobs of the two tools can run together. To prevent that, this script
 holds the lock of the old queue and of the new queue during the switch. New jobs wait for it.
+
+Run it in a terminal without a time limit. If something stops it in the middle, run it again with the
+same arguments. It then finishes the switch. It does the same if "mac-queue" changed without it.
 """
 import argparse, fcntl, os, re, signal, subprocess, sys, tempfile, time
 
@@ -35,6 +38,17 @@ class Tool:
     def waiting(self):
         return [t for t in os.listdir(self.dir) if re.match(r"[01]-[\d.]+-\d+$", t) and self.is_live(t)]
 
+    def runs(self):
+        """Tells if the Perl tool has an active job, also if macOS deleted its lock file."""
+        if self.name != "perl":
+            return False
+        try:
+            with open(os.path.join(self.dir, "active"), errors="replace") as file:
+                pid = file.read().split("\t")[0]
+        except FileNotFoundError:
+            return False
+        return pid.isdigit() and re.match(r"\S*perl\S* .*mac-queue", command_of(pid)) is not None
+
     def is_live(self, ticket):
         if self.name == "hilera":
             try:
@@ -53,10 +67,16 @@ class Tool:
     def hold_if_idle(self):
         """Takes the lock if no job runs or waits."""
         lock = self.lock()
-        if lock and self.waiting():
+        if lock and (self.runs() or self.waiting()):
             lock.close()
             return None
         return lock
+
+    def waiting_or_active(self):
+        lock = self.hold_if_idle()
+        if lock:
+            lock.close()
+        return lock is None
 
     def logs(self):
         """The log and its old files, as {number or "": path}."""
@@ -71,6 +91,10 @@ class Tool:
 
     def log_path(self, number):
         return self.log[:-len(".jsonl")] + number + ".jsonl"
+
+
+def command_of(pid):
+    return subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
 
 
 def take(file, how=fcntl.LOCK_EX):
@@ -96,15 +120,45 @@ def hold_log(log):
 
 
 def move_logs(old, new):
-    """Moves all log files. The result has the moves, for a way back."""
-    held = hold_log(old.log)
-    moved = []
-    for number, path in old.logs().items():
-        os.rename(path, new.log_path(number))
-        moved.append((path, new.log_path(number)))
-    if held:
-        held.close()
-    return moved
+    """Moves all log files. If a file exists in both places, nothing gets lost. A second call continues
+    after an interruption."""
+    held = [hold_log(old.log), hold_log(new.log)]
+    try:
+        for number, path in old.logs().items():
+            move_log(path, number, old, new)
+    finally:
+        for file in held:
+            if file:
+                file.close()
+
+
+def move_log(path, number, old, new):
+    target = new.log_path(number)
+    try:
+        # Unlike a rename, this never replaces a file.
+        os.link(path, target)
+    except FileExistsError:
+        pass
+    if os.path.samefile(path, target):
+        os.remove(path)
+    elif number:
+        free = 1
+        while os.path.exists(new.log_path(".%d" % free)) or os.path.exists(old.log_path(".%d" % free)):
+            free += 1
+        os.rename(path, new.log_path(".%d" % free))
+    else:
+        # Waiting jobs can write to the target, so this only adds lines.
+        append(path, target)
+        os.remove(path)
+
+
+def append(source, target):
+    with open(source, "rb") as file:
+        lines = file.read()
+    with open(target, "ab", buffering=0) as file:
+        while lines:
+            lines = lines[file.write(lines):]
+        os.fsync(file.fileno())
 
 
 def git(checkout, *args):
@@ -148,8 +202,7 @@ def stop_dashboard():
                           capture_output=True, text=True).stdout.split()
     stopped = False
     for pid in pids:
-        command = subprocess.run(["/bin/ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
-        if "mac-queue-dashboard.py" in command:
+        if "mac-queue-dashboard.py" in command_of(pid):
             os.kill(int(pid), signal.SIGTERM)
             stopped = True
     return stopped
@@ -173,53 +226,57 @@ def main():
     old, new = (perl, hilera) if args.to == "hilera" else (hilera, perl)
 
     link = os.path.join(args.checkout, "mac-queue")
-    if os.path.islink(link) and os.readlink(link) == new.program:
+    changed = os.path.islink(link) and os.readlink(link) == new.program
+    if changed and not old.logs() and not old.waiting_or_active():
         sys.exit("mac-queue already uses %s." % new.program)
-    test_program(args.checkout, new, args.pull)
-    if new.logs():
-        sys.exit("These files must not exist before the switch: " + ", ".join(new.logs().values()))
+    test_program(args.checkout, new, args.pull and not changed)
 
-    old_lock = old.hold_if_idle()
-    if not old_lock and args.wait:
-        say("A job runs or waits. This waits for a moment without jobs.")
-    while not old_lock:
+    told = False
+    while True:
+        if changed:
+            # New jobs already go to the new queue. It must stop first.
+            locks = new.lock(), None
+        else:
+            old_lock = old.hold_if_idle()
+            locks = old_lock and new.lock(), old_lock
+        if locks[0]:
+            break
+        if locks[1]:
+            locks[1].close()
         if not args.wait:
             sys.exit("A job runs or waits. Nothing changed.")
+        if not told:
+            say("A job runs or waits. This waits for a moment without jobs.")
+            told = True
         time.sleep(0.2)
-        old_lock = old.hold_if_idle()
-    new_lock = new.hold_if_idle()
-    if not new_lock:
-        sys.exit("The queue in %s has a job. Nothing changed." % new.dir)
+    new_lock, old_lock = locks
 
-    # An interruption in the middle leaves the two queues mixed.
+    # An interruption in the middle leaves the two queues mixed until the next run of this script.
     for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(name, signal.SIG_IGN)
-    say("No job runs or waits. The switch starts.")
-    moved = []
-    try:
-        moved = move_logs(old, new)
-        change_program(args.checkout, new.program, args.pull)
-    except BaseException as error:
-        for before, after in moved:
-            # A job that came in this second already made a new log.
-            if os.path.exists(before):
-                append(before, after)
-            os.rename(after, before)
-        sys.exit("The switch failed, and the old tool stays: %s %s" % (error, getattr(error, "stderr", "") or ""))
-    say("mac-queue uses %s now. Moved log files: %d." % (new.program, len(moved)))
+    if changed:
+        say("mac-queue already uses %s. This finishes the switch." % new.program)
+    else:
+        say("No job runs or waits. The switch starts.")
+        try:
+            move_logs(old, new)
+            change_program(args.checkout, new.program, args.pull)
+        except BaseException as error:
+            say("The switch failed: %s %s" % (error, getattr(error, "stderr", "") or ""))
+            move_logs(new, old)
+            sys.exit("The old tool stays in use, and the log files are back.")
+        say("mac-queue uses %s now." % new.program)
+        # A job can come to the old queue just before the change. It runs there, and the new queue waits.
+        time.sleep(SETTLE)
+        old_lock.close()
 
-    # A job can come to the old queue just before the change. It runs there, and the new queue waits.
-    time.sleep(SETTLE)
-    old_lock.close()
     old_lock = old.hold_if_idle()
     if not old_lock:
-        say("A last job came to the old queue. The new queue waits for it.")
+        say("The old queue still has a job. The new queue waits for it. Do not stop this script.")
     while not old_lock:
         time.sleep(0.5)
         old_lock = old.hold_if_idle()
-    if os.path.exists(old.log):
-        append(old.log, new.log)
-        os.remove(old.log)
+    move_logs(old, new)
     new_lock.close()
     say("The new queue is open.")
 
@@ -229,14 +286,6 @@ def main():
     if stop_dashboard():
         time.sleep(1)
         subprocess.run([link, "dashboard"], env=dict(os.environ, MAC_QUEUE_NO_BROWSER="1"), check=True)
-
-
-def append(source, target):
-    with open(source, "rb") as file:
-        lines = file.read()
-    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, lines)
-    os.close(fd)
 
 
 main()
