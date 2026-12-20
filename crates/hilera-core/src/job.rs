@@ -12,7 +12,7 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    Queue, events, reason, say,
+    HELD, Queue, events, reason, say,
     sys::{self, Group},
 };
 
@@ -80,7 +80,7 @@ impl Job {
         let started = Instant::now();
         record.started();
         let mut stopped = false;
-        let code = match sys::start(self.command().env("MAC_QUEUE_HELD", "1"), &lock) {
+        let code = match sys::start(self.command().envs(HELD.map(|name| (name, "1"))), &lock) {
             Ok((mut child, mut group)) => {
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
                 let status;
