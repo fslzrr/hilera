@@ -42,7 +42,7 @@ The Rust version runs the waiting jobs in this order:
 2. Other normal jobs, in the order in which they came.
 3. Other low jobs, in the order in which they came.
 
-A job never interrupts the active job, so a wait can be longer than 20 minutes. The Perl version does not have the limit of 20 minutes. The dashboard does not know this limit either, so it can show the waiting jobs in a different order. `status` shows the right order.
+A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. The Perl version does not have the limit of 20 minutes. The dashboard does not know this limit either, so it can show the waiting jobs in a different order. `status` shows the right order.
 
 The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
 
@@ -53,7 +53,9 @@ The expected run time of a job does not change the order. A replay of 430 real j
 | Normal job, longest wait | 17 min | 23 min | 26 min |
 | Low job, longest wait | 104 min | 35 min | 35 min |
 
-The limit gives almost all of the gain in the total wait. The estimates are not good enough for more, because runs of the same script can take very different times.
+With the real arrival times, the limit gives almost all of the gain in the total wait. The estimates are weak, because runs of the same script can take very different times. Short jobs first still gives normal jobs a shorter median wait, but a longer maximum.
+
+The result for the total wait depends on the exact arrival times. The replay also ran with small random changes to them, 40 times for each size of change. Short jobs first then saved 0.1 to 0.5 h more than the limit only for changes of up to 1 minute, and 1.4 h for changes of up to 5 minutes. These are mean values.
 
 The Rust version is also different in these points:
 
