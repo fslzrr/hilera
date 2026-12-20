@@ -1,0 +1,87 @@
+#!/usr/bin/perl
+# One queue for all heavy work on this Mac: builds, test runs, full checks and renders.
+# One job runs at a time. The others wait in the order in which they came.
+#
+# Use:
+#   mac-queue "<ticket and job>" <command> [arguments]
+#   mac-queue --low "<job>" <command>     goes after all normal jobs (renders)
+#   mac-queue status                      shows the active job and the waiting jobs
+#
+# Put a full check in as one job: mac-queue "FER-209 check" .../check-before-push.sh <simulator id>
+# A queued command that calls mac-queue again does not wait a second time.
+# The place is free when the command ends, also when mac-queue is stopped.
+use strict; use warnings;
+use Fcntl ':flock'; use Time::HiRes qw(time sleep); use POSIX ':sys_wait_h';
+$| = 1; select((select(STDERR), $| = 1)[0]);
+
+my $dir = $ENV{MAC_QUEUE_DIR} || "/tmp/reprise-mac-queue";
+mkdir $dir;
+
+# Tickets in order, without the tickets of jobs that are gone.
+sub tickets {
+  opendir(my $d, $dir) or die "mac-queue: cannot read $dir: $!\n";
+  my @t = sort grep { /^[01]-/ } readdir $d;
+  return grep {
+    my ($pid) = /-(\d+)$/;
+    my $live = kill(0, $pid) || $!{EPERM};
+    unlink "$dir/$_" unless $live;
+    $live;
+  } @t;
+}
+sub slurp { open(my $f, '<', $_[0]) or return ''; local $/; my $s = <$f>; $s //= ''; $s =~ s{\n+\z}{}; return $s; }
+sub active {
+  my ($pid, $since, $name) = split /\t/, slurp("$dir/active"), 3;
+  return unless $pid && kill(0, $pid);
+  return sprintf "%s (%d min)", $name, (time - $since) / 60;
+}
+
+if (@ARGV == 1 && $ARGV[0] eq 'status') {
+  print "active: ", (active() // "nothing"), "\n";
+  my $n = 0;
+  print "waiting ", ++$n, ": ", slurp("$dir/$_"), "\n" for tickets();
+  exit 0;
+}
+my $class = 0;
+if (@ARGV && $ARGV[0] eq '--low') { $class = 1; shift @ARGV; }
+die "Use: mac-queue [--low] \"<job>\" <command> [arguments]  |  mac-queue status\n" if @ARGV < 2;
+my $name = shift @ARGV;
+if ($ENV{MAC_QUEUE_HELD}) { exec { $ARGV[0] } @ARGV; die "mac-queue: cannot run $ARGV[0]: $!\n"; }
+
+my $file = sprintf "%d-%017.6f-%d", $class, time, $$;
+my $ticket = "$dir/$file";
+open(my $t, '>', $ticket) or die "mac-queue: $!\n"; print $t "$name\n"; close $t;
+my ($child, $stop) = (0, 0);
+END { my $c = $?; unlink $ticket if $ticket && $$ == ($ENV{MAC_QUEUE_OWNER} // $$); $? = $c; }
+for my $s (qw(INT TERM HUP)) { $SIG{$s} = sub { $stop = 1; kill 'TERM', -$child if $child; }; }
+
+open(my $lock, '>>', "$dir/lock") or die "mac-queue: $!\n";
+my ($start, $told) = (time, 0);
+while (1) {
+  exit 143 if $stop;
+  my ($first) = tickets();
+  last if defined $first && $first eq $file && flock($lock, LOCK_EX | LOCK_NB);
+  if (time - $told > 60) {
+    my $before = 0; for (tickets()) { last if $_ eq $file; $before++; }
+    print STDERR "mac-queue: \"$name\" waits. Active: ", (active() // "nothing"), ". Waiting before it: $before\n";
+    $told = time;
+  }
+  sleep 2;
+}
+open(my $a, '>', "$dir/active") or die "mac-queue: $!\n"; print $a join("\t", $$, time, $name); close $a;
+unlink $ticket;
+printf STDERR "mac-queue: \"%s\" starts after %d s\n", $name, time - $start;
+my $began = time;
+$child = fork() // die "mac-queue: $!\n";
+if (!$child) {
+  setpgrp(0, 0); $SIG{$_} = 'DEFAULT' for qw(INT TERM HUP);
+  $ENV{MAC_QUEUE_HELD} = 1; undef $ticket;
+  exec { $ARGV[0] } @ARGV or do { print STDERR "mac-queue: cannot run $ARGV[0]: $!\n"; POSIX::_exit(127); };
+}
+kill 'TERM', -$child if $stop;
+1 while waitpid($child, 0) == -1 && $!{EINTR};
+my $code = $?;
+# After a stop, wait until the whole group is gone, so that the next job has a free Mac.
+if ($stop) { for (1 .. 60) { last unless kill 0, -$child; sleep 1; } kill 'KILL', -$child; }
+unlink "$dir/active";
+printf STDERR "mac-queue: \"%s\" ends after %d s\n", $name, time - $began;
+exit($code & 127 ? 128 + ($code & 127) : $code >> 8);
