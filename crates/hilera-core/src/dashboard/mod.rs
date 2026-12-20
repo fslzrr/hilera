@@ -1,0 +1,906 @@
+//! The facts that the window of the app shows: the jobs, the load of the computer and the builds
+//! outside the queue. This only reads. It has no code for a window.
+
+mod estimate;
+mod job;
+mod load;
+mod lookup;
+mod text;
+
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+pub use estimate::Schedule;
+pub use job::{JobType, JobView, Outcome, Thread};
+pub use load::{LoadPoint, SPAN as LOAD_SPAN, describe as describe_load};
+pub use text::{clock, duration};
+
+use crate::{
+    History, LoggedJob, Paths, Queue,
+    events::now,
+    queue::{ActiveJob, ticket_pid, ticket_start},
+    reason,
+    sys::{self, Process},
+};
+use lookup::{FINISHED, LIVE, Lookup, Places};
+
+/// How long the list keeps a finished job, in seconds.
+const KEEP: f64 = 7.0 * 86_400.0;
+/// `update_jobs` reads all facts again after this time, also if no file changed. The title of a
+/// thread and the branch of a folder can change without a change of the queue.
+const MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Collects the facts. Keep this value, because it has the log, the titles and the load.
+pub struct Dashboard {
+    queue: Queue,
+    history: History,
+    lookup: Lookup,
+    /// The state of the queue files that `snapshot` shows, and the time when it read them.
+    shown: Option<(State, Instant)>,
+    /// The folder of the active job. The home folder is not replaced.
+    active_folder: String,
+    /// The jobs without an end that do not wait or run, but whose process still exists, and the time
+    /// when this list changed. The next event of such a job or the end of its process comes soon.
+    /// But after a restart of the computer, the process number can belong to another process.
+    gap: (Vec<String>, Instant),
+    snapshot: Snapshot,
+}
+
+/// The state of the queue files. If it changes, the jobs changed.
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    log_error: Option<String>,
+    active: Option<ActiveJob>,
+    tickets: Vec<String>,
+}
+
+/// All facts at one moment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub active: Option<Active>,
+    /// The waiting jobs in the order in which they run.
+    pub waiting: Vec<JobView>,
+    /// The jobs of the last 7 days that do not wait or run. The last one that ended comes first.
+    pub finished: Arc<Vec<JobView>>,
+    /// The builds that run outside the queue.
+    pub outside: Vec<Outside>,
+    /// The load of the last 30 minutes, from old to new. It starts with the first measurement.
+    pub loads: Vec<LoadPoint>,
+    pub cores: usize,
+    /// Why the event log cannot be read. The active and waiting jobs are still right, but facts can
+    /// be missing.
+    pub log_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Active {
+    pub job: JobView,
+    /// False after "kill -9" of the queue process, while the command of the job still runs.
+    pub has_queue: bool,
+    /// `None` if `has_queue` is false or if nothing was measured yet.
+    pub usage: Option<Usage>,
+    pub steps: Vec<Step>,
+}
+
+/// What a job and its child processes use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Usage {
+    /// 100 is one core.
+    pub cpu: f64,
+    /// In bytes.
+    pub memory: u64,
+}
+
+/// A step of `check-before-push.sh`. It ends when the next step starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub name: String,
+    /// The start, in seconds since 1970.
+    pub since: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outside {
+    pub pid: i32,
+    pub folder: String,
+    pub thread: Option<Thread>,
+}
+
+/// The time in which a job ran, for a chart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Run<'a> {
+    pub job: &'a JobView,
+    pub is_active: bool,
+    /// In seconds since 1970. This can be before the start of the chart.
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Dashboard {
+    pub fn new(paths: Paths) -> Self {
+        let home = env::home_dir().unwrap_or_else(|| "/".into());
+        Self::with_home(paths, home)
+    }
+
+    fn with_home(paths: Paths, home: PathBuf) -> Self {
+        Self {
+            history: History::new(&paths.log),
+            queue: Queue::open(paths),
+            lookup: Lookup::new(home),
+            shown: None,
+            active_folder: String::new(),
+            gap: (Vec::new(), Instant::now()),
+            snapshot: Snapshot {
+                cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
+                ..Snapshot::default()
+            },
+        }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Reads the queue files and the new lines of the log. It returns true if it made a new list of
+    /// the jobs. If nothing changed, this is fast, so call it after each change of a file and also
+    /// from time to time: after "kill -9" of a job, no file changes.
+    ///
+    /// It returns an error if it cannot read the queue folder. An error of the log is in the
+    /// snapshot, because the active and waiting jobs do not need the log.
+    pub fn update_jobs(&mut self) -> io::Result<bool> {
+        let log_error = match self.history.refresh() {
+            Ok(has_new_lines) => {
+                if has_new_lines {
+                    // This stays if the next step fails. The next call then shows the new lines.
+                    self.shown = None;
+                }
+                None
+            }
+            Err(error) => Some(reason(&error)),
+        };
+        let mut state = State {
+            log_error,
+            tickets: self.queue.tickets()?,
+            // A job that starts writes "active" before it removes its ticket. So this reads "active"
+            // after the tickets. It can see a job twice, but it cannot miss one.
+            active: self.queue.active_job(),
+        };
+        if let Some(active) = &state.active
+            && active.is_alive
+        {
+            state
+                .tickets
+                .retain(|id| ticket_pid(id) != Some(active.pid));
+        }
+        let is_same =
+            |(shown, read): &(State, Instant)| *shown == state && read.elapsed() < MAX_AGE;
+        let (jobs, since) = &self.gap;
+        let has_gap = !jobs.is_empty() && since.elapsed() < MAX_AGE;
+        if !has_gap && self.shown.as_ref().is_some_and(is_same) {
+            return Ok(false);
+        }
+        self.read_jobs(&state, now());
+        self.shown = Some((state, Instant::now()));
+        Ok(true)
+    }
+
+    fn read_jobs(&mut self, state: &State, now: f64) {
+        let active = state.active.as_ref().map(|active| self.active_job(active));
+        let waiting: Vec<_> = state
+            .tickets
+            .iter()
+            .filter_map(|id| self.waiting_job(id))
+            .collect();
+
+        let live: HashSet<_> = active
+            .iter()
+            .chain(&waiting)
+            .map(|job| job.id.as_str())
+            .collect();
+        let mut gap = Vec::new();
+        let finished = self.history.jobs().iter().filter(|job| {
+            let last = job.ended.map_or(job.queued, |end| end.time);
+            if last <= now - KEEP || live.contains(job.id.as_str()) {
+                return false;
+            }
+            // A job without an end can be between two files at this moment. If its process is gone,
+            // the job was killed.
+            let is_over = job.ended.is_some() || !job.pid.is_some_and(sys::process_exists);
+            if !is_over {
+                gap.push(job.id.clone());
+            }
+            is_over
+        });
+        let mut finished: Vec<_> = finished
+            .map(|job| view(job, &mut self.lookup, FINISHED))
+            .collect();
+        if self.gap.0 != gap {
+            self.gap = (gap, Instant::now());
+        }
+        finished.sort_by(|a, b| b.last_time().total_cmp(&a.last_time()));
+
+        self.active_folder = active
+            .as_ref()
+            .map_or_else(String::new, |job| self.folder(job));
+        self.snapshot.log_error = state.log_error.clone();
+        let has_queue = state.active.as_ref().is_some_and(|active| active.is_alive);
+        let old = self.snapshot.active.take();
+        self.snapshot.active = active.map(|job| {
+            let job = self.with_live_facts(job, &finished);
+            // The next measurement brings new values.
+            let old = old.filter(|old| old.job.id == job.id);
+            let (usage, steps) = old.map_or((None, Vec::new()), |old| (old.usage, old.steps));
+            Active {
+                job,
+                has_queue,
+                usage: usage.filter(|_| has_queue),
+                steps,
+            }
+        });
+        self.snapshot.waiting = waiting
+            .into_iter()
+            .map(|job| self.with_live_facts(job, &finished))
+            .collect();
+        self.snapshot.finished = Arc::new(finished);
+    }
+
+    fn active_job(&mut self, active: &ActiveJob) -> JobView {
+        let is_it = |job: &&LoggedJob| {
+            job.pid == Some(active.pid)
+                && job.ended.is_none()
+                // The process number can belong to a lost job too.
+                && match job.started {
+                    Some(started) => (started - active.since).abs() < 5.0,
+                    None => job.name == active.name,
+                }
+        };
+        let mut job = match self.history.jobs().iter().rfind(is_it) {
+            Some(job) => view(job, &mut self.lookup, LIVE),
+            None => {
+                let id = format!("active-{}-{}", active.pid, active.since);
+                self.unknown_job(id, active.pid, &active.name, false, active.since)
+            }
+        };
+        job.started = Some(active.since);
+        job
+    }
+
+    fn waiting_job(&mut self, id: &str) -> Option<JobView> {
+        if let Some(job) = self.history.job(id) {
+            return Some(view(job, &mut self.lookup, LIVE));
+        }
+        let (low, queued) = ticket_start(id)?;
+        let name = self.queue.read(id);
+        Some(self.unknown_job(id.into(), ticket_pid(id)?, &name, low, queued))
+    }
+
+    /// A job that the log does not have, for example because the log cannot be written.
+    fn unknown_job(&mut self, id: String, pid: i32, name: &str, low: bool, queued: f64) -> JobView {
+        let Places { folder, session } = self.lookup.places(pid, name);
+        JobView {
+            id,
+            pid: Some(pid),
+            name: name.into(),
+            low,
+            job_type: JobType::of(name, ""),
+            folder: self.lookup.short(&folder),
+            command: String::new(),
+            branch: None,
+            thread: self.lookup.thread("", &session, LIVE),
+            queued,
+            started: None,
+            ended: None,
+            expected: None,
+        }
+    }
+
+    /// Adds the facts that only active and waiting jobs need.
+    fn with_live_facts(&mut self, mut job: JobView, finished: &[JobView]) -> JobView {
+        let folder = self.folder(&job);
+        job.branch = self.lookup.branch(&folder);
+        let logged = self.history.job(&job.id);
+        let usual = logged.and_then(|logged| self.history.usual(&logged.command));
+        job.expected = estimate::expected(&job, finished, usual.map(|time| time.as_secs_f64()));
+        job
+    }
+
+    /// The folder of an active or waiting job, with the full path.
+    fn folder(&mut self, job: &JobView) -> String {
+        match (self.history.job(&job.id), job.pid) {
+            (Some(logged), _) => logged.folder.clone(),
+            (None, Some(pid)) => self.lookup.places(pid, &job.name).folder,
+            (None, None) => String::new(),
+        }
+    }
+
+    /// Measures the load, what the active job uses, its steps, and the builds outside the queue. No
+    /// file tells about a change of these, so call it every few seconds.
+    pub fn measure(&mut self) {
+        let now = now();
+        if let Some(load) = sys::load() {
+            self.snapshot.loads.push(LoadPoint { time: now, load });
+        }
+        // After a change of the clock, a point can be in the future.
+        let is_good = |point: &LoadPoint| (now - load::SPAN..=now).contains(&point.time);
+        self.snapshot.loads.retain(is_good);
+
+        // If "ps" fails, the old values stay.
+        if let Ok(processes) = sys::processes() {
+            self.use_processes(&processes);
+        }
+        if let Some(active) = &mut self.snapshot.active {
+            let since = active.job.started.unwrap_or(active.job.queued);
+            active.steps = steps(Path::new(&self.active_folder), since);
+        }
+    }
+
+    fn use_processes(&mut self, processes: &[Process]) {
+        let active = self.snapshot.active.as_ref();
+        let active_pid = active.filter(|a| a.has_queue).and_then(|a| a.job.pid);
+        // After "kill -9" of the queue process, nothing connects the processes of the job with it.
+        // The folder is the only sign that a build belongs to the job.
+        let orphan_folder = active
+            .filter(|a| !a.has_queue && !self.active_folder.is_empty())
+            .map(|_| PathBuf::from(&self.active_folder));
+        let members = active_pid.map_or_else(HashSet::new, |pid| family(processes, pid));
+        if let Some(active) = &mut self.snapshot.active {
+            let members = processes.iter().filter(|p| members.contains(&p.pid));
+            active.usage = members.fold(None, |sum, process| {
+                let sum = sum.unwrap_or(Usage {
+                    cpu: 0.0,
+                    memory: 0,
+                });
+                Some(Usage {
+                    cpu: sum.cpu + process.cpu,
+                    memory: sum.memory + process.memory,
+                })
+            });
+        }
+        self.snapshot.outside = processes
+            .iter()
+            .filter(|process| is_build(&process.command) && !members.contains(&process.pid))
+            .filter_map(|process| {
+                let Places { folder, session } = self.lookup.places(process.pid, &process.command);
+                let is_of_orphan = |orphan: &PathBuf| Path::new(&folder).starts_with(orphan);
+                if orphan_folder.as_ref().is_some_and(is_of_orphan) {
+                    return None;
+                }
+                Some(Outside {
+                    pid: process.pid,
+                    folder: self.lookup.short(&folder),
+                    thread: self.lookup.thread("", &session, LIVE),
+                })
+            })
+            .collect();
+    }
+}
+
+impl Snapshot {
+    pub fn schedule(&self, now: f64) -> Schedule {
+        let active = self.active.as_ref().map(|active| &active.job);
+        estimate::schedule(active, &self.waiting, now)
+    }
+
+    /// The jobs that ran at any time between `from` and `now`. A lost job is not in the list,
+    /// because nobody knows its end.
+    pub fn runs(&self, from: f64, now: f64) -> Vec<Run<'_>> {
+        let finished = self.finished.iter().filter_map(|job| {
+            Some(Run {
+                job,
+                is_active: false,
+                start: job.started?,
+                end: job.ended?.time,
+            })
+        });
+        let active = self.active.iter().filter_map(|active| {
+            Some(Run {
+                job: &active.job,
+                is_active: true,
+                start: active.job.started?,
+                end: now,
+            })
+        });
+        finished
+            .chain(active)
+            .filter(|run| run.end > from)
+            .collect()
+    }
+}
+
+impl Outside {
+    /// The thread of the build, or else its folder.
+    pub fn place(&self) -> String {
+        match &self.thread {
+            Some(_) => job::thread_text(self.thread.as_ref()),
+            None => self.folder.clone(),
+        }
+    }
+}
+
+fn view(job: &LoggedJob, lookup: &mut Lookup, title_age: Duration) -> JobView {
+    let command = job.command.join(" ");
+    JobView {
+        id: job.id.clone(),
+        pid: job.pid,
+        name: job.name.clone(),
+        low: job.low,
+        job_type: JobType::of(&job.name, &command),
+        folder: lookup.short(&job.folder),
+        command: lookup.short(&command),
+        branch: None,
+        thread: lookup.thread(&job.thread, &job.session, title_age),
+        queued: job.queued,
+        started: job.started,
+        ended: job.ended,
+        expected: None,
+    }
+}
+
+/// The steps of `check-before-push.sh`: it writes one log file for each step that started.
+fn steps(folder: &Path, since: f64) -> Vec<Step> {
+    let files = fs::read_dir(folder.join(".tmp/check"));
+    let mut steps: Vec<_> = files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let created = file.metadata().ok()?.created().ok()?;
+            let step = Step {
+                name: name.strip_suffix(".log")?.to_string(),
+                since: created.duration_since(UNIX_EPOCH).ok()?.as_secs_f64(),
+            };
+            // The files of an earlier run can still be there.
+            (!name.starts_with('.') && step.since >= since - 1.0).then_some(step)
+        })
+        .collect();
+    steps.sort_by(|a, b| a.since.total_cmp(&b.since));
+    steps
+}
+
+/// A process and all processes below it. It is empty if the process does not exist.
+fn family(processes: &[Process], root: i32) -> HashSet<i32> {
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for process in processes {
+        children
+            .entry(process.parent)
+            .or_default()
+            .push(process.pid);
+    }
+    let mut found = HashSet::new();
+    let mut open = Vec::new();
+    if processes.iter().any(|process| process.pid == root) {
+        open.push(root);
+    }
+    while let Some(pid) = open.pop() {
+        if found.insert(pid) {
+            open.extend(children.get(&pid).into_iter().flatten());
+        }
+    }
+    found
+}
+
+/// Tells if a command is a build that must run in the queue.
+fn is_build(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or_default();
+    program.rsplit('/').next() == Some("xcodebuild")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        fs::File,
+        io::Write,
+        process::{self, Command},
+    };
+    use tempfile::TempDir;
+
+    /// No process has this number.
+    const GONE: i32 = i32::MAX;
+
+    struct Test {
+        dir: TempDir,
+        dashboard: Dashboard,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                dir: dir.path().into(),
+                log: dir.path().join("events.jsonl"),
+            };
+            // On macOS, the temporary folder is behind a link. The system gives the real path.
+            let home = dir.path().canonicalize().unwrap().join("home");
+            Self {
+                dashboard: Dashboard::with_home(paths, home),
+                dir,
+            }
+        }
+
+        fn log(&self, event: Value) {
+            let mut options = File::options();
+            let log = self.dir.path().join("events.jsonl");
+            let mut file = options.append(true).create(true).open(log).unwrap();
+            writeln!(file, "{event}").unwrap();
+        }
+
+        fn queued(&self, id: &str, name: &str, pid: i32, time: f64) {
+            let folder = self.dir.path().canonicalize().unwrap().join("home/work");
+            self.log(json!({
+                "event": "queued", "id": id, "t": time, "pid": pid, "name": name, "low": 0,
+                "cwd": folder, "command": ["sh", folder.join("run.sh")], "thread": "",
+                "session": "",
+            }));
+        }
+
+        fn ran(&self, id: &str, name: &str, start: f64, seconds: f64, code: u8) {
+            self.queued(id, name, GONE, start);
+            self.log(json!({"event": "started", "id": id, "t": start}));
+            let end = start + seconds;
+            self.log(json!({"event": "ended", "id": id, "t": end, "code": code, "stopped": 0}));
+        }
+
+        /// Writes a file of the queue folder and locks it, as the process of a job does.
+        fn locked(&self, name: &str, text: &str) -> File {
+            let mut file = File::create(self.dir.path().join(name)).unwrap();
+            file.lock().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            file
+        }
+
+        fn ticket(&self, low: u8, waited: f64, pid: i32, name: &str) -> (String, File) {
+            let id = format!("{low}-{:017.6}-{pid}", now() - waited);
+            let file = self.locked(&id, &format!("{name}\n"));
+            (id, file)
+        }
+
+        fn active(&self, pid: i32, since: f64, name: &str) -> [File; 2] {
+            let active = self.locked("active", &format!("{pid}\t{since:.6}\t{name}"));
+            [active, self.locked("lock", "")]
+        }
+
+        fn update(&mut self) -> &Snapshot {
+            assert!(self.dashboard.update_jobs().unwrap());
+            self.dashboard.snapshot()
+        }
+    }
+
+    fn names<'a>(jobs: impl IntoIterator<Item = &'a JobView>) -> Vec<&'a str> {
+        jobs.into_iter().map(|job| job.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_active_job_has_the_facts_of_the_log() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        let start = now() - 30.0;
+        for (n, seconds) in [40.0, 60.0, 50.0].into_iter().enumerate() {
+            let id = format!("old-{n}");
+            test.ran(&id, "FER-1 build", start - 900.0 + n as f64, seconds, 0);
+        }
+        // A lost job had the same process number.
+        test.queued("lost", "FER-1 build", GONE, start - 5000.0);
+        test.log(json!({"event": "started", "id": "lost", "t": start - 5000.0}));
+        test.queued("now", "FER-1 build", GONE, start - 10.0);
+        test.log(json!({"event": "started", "id": "now", "t": start}));
+        let _files = test.active(GONE, start, "FER-1 build");
+
+        let snapshot = test.update();
+        let job = &snapshot.active.as_ref().unwrap().job;
+        assert_eq!(job.id, "now");
+        assert_eq!(job.folder, "~/work");
+        assert_eq!(job.command, "sh ~/work/run.sh");
+        assert_eq!(job.expected, Some(50.0));
+        let free = snapshot.schedule(start + 30.0).free.unwrap();
+        assert!((free - 20.0).abs() < 0.1, "{free}");
+        let expected = ["FER-1 build"; 4];
+        assert_eq!(names(&*snapshot.finished), expected, "the lost job is over");
+    }
+
+    #[test]
+    fn the_waiting_jobs_have_the_order_of_the_queue() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let _files = [
+            test.ticket(0, 60.0, 11, "second"),
+            test.ticket(1, 1300.0, 12, "a low job that waited 20 minutes"),
+            test.ticket(1, 90.0, 13, "last"),
+            test.ticket(0, 30.0, 14, "third"),
+        ];
+        // The active job still has its ticket for a moment.
+        let ticket = test.ticket(0, 99.0, 15, "active");
+        let _active = test.active(15, now(), "active");
+        let order = [
+            "a low job that waited 20 minutes",
+            "second",
+            "third",
+            "last",
+        ];
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), order);
+        assert!(snapshot.waiting[0].low && !snapshot.waiting[1].low);
+        // The active job has no ticket from this moment on. The status then shows the same order.
+        fs::remove_file(test.dir.path().join(&ticket.0)).unwrap();
+        assert_eq!(test.dashboard.queue.waiting().unwrap(), order);
+    }
+
+    #[test]
+    fn a_job_that_waits_is_not_in_the_history() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        let own = process::id() as i32;
+        let (id, file) = test.ticket(0, 5.0, own, "waits");
+        test.queued(&id, "waits", own, now() - 5.0);
+        test.queued("killed", "killed", GONE, now() - 9.0);
+        test.queued("old", "old", GONE, now() - 8.0 * 86_400.0);
+        test.ran("failed", "failed", now() - 99.0, 5.0, 1);
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), ["waits"]);
+        assert_eq!(names(&*snapshot.finished), ["killed", "failed"]);
+        assert_eq!(snapshot.finished[0].outcome(), Outcome::Lost);
+
+        // The job left its ticket, but it did not write the next event yet.
+        file.unlock().unwrap();
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), [""; 0]);
+        assert_eq!(names(&*snapshot.finished), ["killed", "failed"]);
+    }
+
+    #[test]
+    fn an_update_without_a_change_does_nothing() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        test.ran("one", "one", now() - 50.0, 5.0, 0);
+        test.update();
+        assert!(!test.dashboard.update_jobs().unwrap());
+        test.ran("two", "two", now() - 40.0, 5.0, 0);
+        assert_eq!(names(&*test.update().finished), ["two", "one"]);
+        let (_, file) = test.ticket(0, 1.0, 11, "three");
+        test.update();
+        // After "kill -9", only the lock is gone.
+        file.unlock().unwrap();
+        assert_eq!(test.update().waiting, []);
+        assert!(!test.dashboard.update_jobs().unwrap());
+    }
+
+    #[test]
+    fn a_job_without_a_log_entry_shows_its_process() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let own = process::id() as i32;
+        let (id, _file) = test.ticket(1, 5.0, own, "FER-9 tests");
+        assert_eq!(ticket_pid(&id), Some(own));
+        let job = &test.update().waiting[0];
+        assert_eq!((job.name.as_str(), job.low), ("FER-9 tests", true));
+        assert!(job.folder.ends_with("hilera-core"), "{}", job.folder);
+        assert!((now() - job.queued - 5.0).abs() < 3.0);
+    }
+
+    fn process(pid: i32, parent: i32, command: &str) -> Process {
+        Process {
+            pid,
+            parent,
+            cpu: 50.0,
+            memory: 1000,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn a_build_outside_the_queue_gives_a_warning() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        test.queued("now", "a job", 7, now());
+        let files = test.active(7, now(), "a job");
+        test.update();
+        let processes = [
+            process(1, 0, "init"),
+            process(7, 1, "hilera a job"),
+            process(8, 7, "sh build.sh"),
+            process(9, 8, "/usr/bin/xcodebuild test"),
+            process(20, 1, "xcodebuild"),
+            process(21, 1, "vim xcodebuild"),
+            process(22, 1, "/usr/bin/xcodebuild-log"),
+        ];
+        test.dashboard.use_processes(&processes);
+        let snapshot = test.dashboard.snapshot();
+        let usage = snapshot.active.as_ref().unwrap().usage.unwrap();
+        assert_eq!((usage.cpu, usage.memory), (150.0, 3000));
+        let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
+        assert_eq!(outside, [20]);
+
+        // The queue process was killed, but the command still runs. The log has no event for it.
+        let [active, _lock] = files;
+        active.unlock().unwrap();
+        let builds = ["home/work/app", "home/other"].map(|folder| {
+            let folder = test.dir.path().canonicalize().unwrap().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let mut build = Command::new("sleep");
+            build.arg("60").current_dir(folder).spawn().unwrap()
+        });
+        let table: Vec<_> = builds
+            .iter()
+            .map(|build| process(build.id() as i32, 1, "xcodebuild test"))
+            .collect();
+        test.update();
+        test.dashboard.use_processes(&table);
+        let snapshot = test.dashboard.snapshot();
+        let active = snapshot.active.as_ref().unwrap();
+        assert_eq!((active.has_queue, active.usage), (false, None));
+        let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
+        assert_eq!(
+            outside,
+            [table[1].pid],
+            "only the build in the other folder"
+        );
+        for mut build in builds {
+            build.kill().unwrap();
+            build.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_error_of_the_queue_folder_does_not_hide_new_lines() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        test.update();
+        test.ran("one", "one", now() - 50.0, 5.0, 0);
+        let dir = std::mem::replace(
+            &mut test.dashboard.queue.paths.dir,
+            "/does/not/exist".into(),
+        );
+        assert!(test.dashboard.update_jobs().is_err());
+        test.dashboard.queue.paths.dir = dir;
+        assert_eq!(names(&*test.update().finished), ["one"]);
+    }
+
+    #[test]
+    fn the_live_jobs_do_not_need_the_log() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let log = test.dir.path().join("events.jsonl");
+        fs::write(&log, "").unwrap();
+        // A file is not a folder, so the system gives an error for this path.
+        test.dashboard.history = History::new(log.join("events.jsonl"));
+        let (_, _ticket) = test.ticket(0, 5.0, 11, "waits");
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), ["waits"]);
+        assert!(snapshot.log_error.is_some());
+        assert!(!test.dashboard.update_jobs().unwrap(), "the same error");
+        test.dashboard.history = History::new(log);
+        assert_eq!(test.update().log_error, None);
+    }
+
+    #[test]
+    fn a_killed_job_comes_when_its_process_is_gone() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let mut killed = Command::new("sleep").arg("60").spawn().unwrap();
+        test.queued("killed", "killed", killed.id() as i32, now());
+        // The lock is free, but the process is not gone yet.
+        assert_eq!(names(&*test.update().finished), [""; 0]);
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        assert_eq!(names(&*test.update().finished), ["killed"]);
+        assert!(!test.dashboard.update_jobs().unwrap());
+    }
+
+    #[test]
+    fn a_lost_job_with_the_number_of_another_process_makes_no_lists() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        let other = process::id() as i32;
+        test.queued("lost", "lost", other, now());
+        test.update();
+        assert!(test.dashboard.update_jobs().unwrap(), "the end can come");
+        test.dashboard.gap.1 = Instant::now().checked_sub(MAX_AGE).unwrap();
+        assert!(!test.dashboard.update_jobs().unwrap());
+        // The next killed job gets its own time.
+        test.queued("new", "new", other, now());
+        test.update();
+        assert!(test.dashboard.update_jobs().unwrap());
+    }
+
+    #[test]
+    fn a_new_job_can_have_the_process_number_of_a_killed_job() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let [active, _lock] = test.active(11, now(), "killed");
+        active.unlock().unwrap();
+        let _ticket = test.ticket(0, 5.0, 11, "new");
+        let snapshot = test.update();
+        assert_eq!(names(&snapshot.waiting), ["new"]);
+        assert!(!snapshot.active.as_ref().unwrap().has_queue);
+    }
+
+    #[test]
+    fn the_load_has_only_the_last_30_minutes() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let time = now();
+        // The clock went back, so the first point is in the future.
+        let times = [time + 99.0, time - LOAD_SPAN - 9.0, time - 60.0];
+        let points = times.map(|time| LoadPoint { time, load: 1.0 });
+        test.dashboard.snapshot.loads = points.into();
+        test.dashboard.measure();
+        let loads = &test.dashboard.snapshot().loads;
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0], points[2]);
+    }
+
+    #[test]
+    fn measure_adds_the_load_and_the_steps() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let logs = test.dir.path().join("home/work/.tmp/check");
+        fs::create_dir_all(&logs).unwrap();
+        let began = now();
+        test.queued("now", "a job", 7, began);
+        let _files = test.active(7, began, "a job");
+        for name in ["lint.log", "build.log", "notes.txt"] {
+            fs::write(logs.join(name), "").unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
+        test.update();
+        test.dashboard.measure();
+        let snapshot = test.dashboard.snapshot();
+        assert_eq!(snapshot.loads.len(), 1);
+        let steps = &snapshot.active.as_ref().unwrap().steps;
+        let steps: Vec<_> = steps.iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(steps, ["lint", "build"]);
+        assert_eq!(super::steps(&logs.join("../.."), now() + 60.0), []);
+    }
+
+    #[test]
+    fn runs_have_the_jobs_of_the_chart() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let time = now();
+        test.ran("old", "old", time - 9000.0, 5.0, 0);
+        test.ran("cut", "cut", time - 2000.0, 500.0, 0);
+        test.queued("lost", "lost", GONE, time - 50.0);
+        test.log(json!({"event": "started", "id": "lost", "t": time - 50.0}));
+        let _files = test.active(7, time - 9.0, "active");
+        let snapshot = test.update();
+        let runs = snapshot.runs(time - LOAD_SPAN, time);
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|r| (r.job.name.as_str(), r.is_active))
+            .collect();
+        assert_eq!(runs, [("cut", false), ("active", true)]);
+    }
+
+    #[test]
+    fn a_family_ends_also_if_the_table_has_a_circle() {
+        let processes = [process(1, 2, "a"), process(2, 1, "b"), process(3, 9, "c")];
+        assert_eq!(family(&processes, 1), HashSet::from([1, 2]));
+        assert_eq!(family(&processes, 9), HashSet::new());
+    }
+
+    #[test]
+    fn git_is_not_needed_for_the_history() {
+        // The branch is only for active and waiting jobs.
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let folder = test.dir.path().join("home/work");
+        let mut git = Command::new("git");
+        git.args(["init", "-q", "-b", "main"]).arg(&folder);
+        assert!(git.status().unwrap().success());
+        test.ran("done", "done", now() - 50.0, 5.0, 0);
+        test.queued("now", "a job", 7, now());
+        let _files = test.active(7, now(), "a job");
+        let snapshot = test.update();
+        let active = &snapshot.active.as_ref().unwrap().job;
+        assert_eq!(active.branch.as_deref(), Some("main"));
+        assert_eq!(snapshot.finished[0].branch, None);
+    }
+}

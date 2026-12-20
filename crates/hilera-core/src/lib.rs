@@ -1,6 +1,7 @@
 //! The code that the command-line tool and the app share.
 
 mod cancel;
+pub mod dashboard;
 mod events;
 mod history;
 mod job;
