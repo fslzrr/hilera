@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde_json::{Deserializer, Value};
 
 use super::Thread;
@@ -23,14 +23,26 @@ pub const LIVE: Duration = Duration::from_secs(30);
 pub const FINISHED: Duration = Duration::from_secs(10 * 60);
 /// No answer stays longer than this.
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// If another program locks the T3 Code database, nothing asks it again for this time. Each question
+/// waits up to one second, and the history has many threads.
+const T3_PAUSE: Duration = Duration::from_secs(10);
 /// Session files are large, so a search for the title reads only the end.
 const SESSION_END: u64 = 2_000_000;
 
 pub struct Lookup {
     home: PathBuf,
-    threads: Cache<(String, String), Option<Thread>>,
+    threads: Cache<(String, String), Title>,
+    /// When the T3 Code database was locked.
+    t3_locked: Option<Instant>,
     branches: Cache<String, Option<String>>,
     places: Cache<(i32, String), Places>,
+}
+
+#[derive(Clone)]
+struct Title {
+    thread: Option<Thread>,
+    /// False if the T3 Code database did not answer. It can know a better title.
+    is_sure: bool,
 }
 
 /// What a process tells about its job. This is for a process that the log does not know.
@@ -46,6 +58,7 @@ impl Lookup {
         Self {
             home,
             threads: Cache::new(),
+            t3_locked: None,
             branches: Cache::new(),
             places: Cache::new(),
         }
@@ -69,16 +82,29 @@ impl Lookup {
         }
         let key = (thread.to_string(), session.to_string());
         let home = &self.home;
-        // A locked database gives no title either, so an empty answer gets a new search soon.
-        let max_age = |found: &Option<Thread>| match found {
-            Some(_) => max_age,
-            None => max_age.min(LIVE),
+        let locked = &mut self.t3_locked;
+        let max_age = |title: &Title| {
+            if title.is_sure && title.thread.is_some() {
+                max_age
+            } else {
+                max_age.min(LIVE)
+            }
         };
-        self.threads.get(key, max_age, || {
+        let find = || {
+            let t3 = if locked.is_some_and(|since| since.elapsed() < T3_PAUSE) {
+                Err(Locked)
+            } else {
+                let title = t3_title(home, thread);
+                *locked = title.is_err().then(Instant::now);
+                title
+            };
+            let is_sure = t3.is_ok();
             let found = |title: Option<String>, app| title.map(|title| Thread { title, app });
-            found(t3_title(home, thread), "T3 Code")
-                .or_else(|| found(claude_title(home, session), "Claude Code"))
-        })
+            let thread = found(t3.unwrap_or_default(), "T3 Code")
+                .or_else(|| found(claude_title(home, session), "Claude Code"));
+            Title { thread, is_sure }
+        };
+        self.threads.get(key, max_age, find).thread
     }
 
     pub fn branch(&mut self, folder: &str) -> Option<String> {
@@ -102,7 +128,14 @@ impl Lookup {
     pub fn places(&mut self, pid: i32, name: &str) -> Places {
         self.places.get(
             (pid, name.to_string()),
-            |_| MAX_AGE,
+            // "lsof" can fail. It then gives no folder.
+            |places| {
+                if places.folder.is_empty() {
+                    LIVE
+                } else {
+                    MAX_AGE
+                }
+            },
             || {
                 let OpenFiles { folder, outputs } = sys::open_files(pid);
                 let session = [&folder].into_iter().chain(&outputs);
@@ -128,16 +161,29 @@ fn session_in(path: &str) -> Option<&str> {
     })
 }
 
-fn t3_title(home: &Path, thread: &str) -> Option<String> {
+/// Another program locks the T3 Code database.
+#[derive(Debug)]
+struct Locked;
+
+fn t3_title(home: &Path, thread: &str) -> Result<Option<String>, Locked> {
     if thread.is_empty() {
-        return None;
+        return Ok(None);
     }
+    match ask_t3(home, thread) {
+        Ok(title) => Ok(title.filter(|title| !title.is_empty())),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(Locked),
+        // For example, this computer does not have T3 Code.
+        Err(_) => Ok(None),
+    }
+}
+
+fn ask_t3(home: &Path, thread: &str) -> rusqlite::Result<Option<String>> {
     let path = home.join(".t3/userdata/statev2.sqlite");
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    db.busy_timeout(Duration::from_secs(1)).ok()?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(1))?;
     let query = "select title from orchestration_v2_projection_threads where thread_id = ?";
     let title = db.query_row(query, [thread], |row| row.get::<_, Option<String>>(0));
-    title.optional().ok()??.filter(|title| !title.is_empty())
+    Ok(title.optional()?.flatten())
 }
 
 fn claude_title(home: &Path, session: &str) -> Option<String> {
@@ -289,6 +335,65 @@ mod tests {
         assert_eq!(cache.get("a", |_| Duration::ZERO, || 3), 3);
     }
 
+    /// Makes all answers older.
+    fn age<K, V>(cache: &mut Cache<K, V>, age: Duration) {
+        for (found, _) in cache.0.values_mut() {
+            *found = Instant::now().checked_sub(age).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_locked_t3_database_is_asked_only_once() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".t3/userdata");
+        let project = home.path().join(".claude/projects/a");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let line = r#"{"type":"ai-title","aiTitle":"session"}"#;
+        fs::write(project.join(format!("{SESSION}.jsonl")), line).unwrap();
+        let db = Connection::open(data.join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            "create table orchestration_v2_projection_threads (thread_id text, title text);
+             insert into orchestration_v2_projection_threads values ('t1', 'one'), ('t2', 'two');
+             begin exclusive;",
+        )
+        .unwrap();
+        let mut lookup = Lookup::new(home.path().into());
+        let title = |lookup: &mut Lookup, thread, session| {
+            let thread = lookup.thread(thread, session, FINISHED);
+            thread.map(|thread| thread.title)
+        };
+        assert_eq!(title(&mut lookup, "t1", ""), None);
+        db.execute_batch("commit").unwrap();
+        // The database is free again, so an answer would show that the lookup asked it.
+        let session = Some("session".to_string());
+        assert_eq!(title(&mut lookup, "t2", SESSION), session);
+        lookup.t3_locked = Instant::now().checked_sub(T3_PAUSE);
+        age(&mut lookup.threads, LIVE);
+        assert_eq!(title(&mut lookup, "t1", "").as_deref(), Some("one"));
+        assert_eq!(title(&mut lookup, "t2", SESSION).as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_search_without_a_folder_is_repeated_soon() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut lookup = Lookup::new("/".into());
+        let pid = std::process::id() as i32;
+        // "lsof" failed for the first process.
+        for (name, folder) in [("failed", ""), ("good", "/known")] {
+            let places = Places {
+                folder: folder.into(),
+                ..Places::default()
+            };
+            let answer = (Instant::now(), places);
+            lookup.places.0.insert((pid, name.into()), answer);
+        }
+        assert_eq!(lookup.places(pid, "failed").folder, "");
+        age(&mut lookup.places, LIVE);
+        assert_ne!(lookup.places(pid, "failed").folder, "");
+        assert_eq!(lookup.places(pid, "good").folder, "/known");
+    }
+
     #[test]
     fn a_search_without_a_title_is_repeated_soon() {
         let home = tempfile::tempdir().unwrap();
@@ -298,10 +403,8 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         let line = r#"{"type":"ai-title","aiTitle":"new"}"#;
         fs::write(project.join(format!("{SESSION}.jsonl")), line).unwrap();
-        let mut title_after = |age: Duration| {
-            for (found, _) in lookup.threads.0.values_mut() {
-                *found = Instant::now().checked_sub(age).unwrap();
-            }
+        let mut title_after = |time: Duration| {
+            age(&mut lookup.threads, time);
             let thread = lookup.thread("", SESSION, FINISHED);
             thread.map(|thread| thread.title)
         };

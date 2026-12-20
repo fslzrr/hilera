@@ -45,9 +45,10 @@ pub struct Dashboard {
     shown: Option<(State, Instant)>,
     /// The folder of the active job. The home folder is not replaced.
     active_folder: String,
-    /// The log has a job without an end that does not wait or run, but its process still exists.
-    /// The next event of the job or the end of the process comes soon.
-    has_gap: bool,
+    /// The jobs without an end that do not wait or run, but whose process still exists, and the time
+    /// when this list changed. The next event of such a job or the end of its process comes soon.
+    /// But after a restart of the computer, the process number can belong to another process.
+    gap: (Vec<String>, Instant),
     snapshot: Snapshot,
 }
 
@@ -134,7 +135,7 @@ impl Dashboard {
             lookup: Lookup::new(home),
             shown: None,
             active_folder: String::new(),
-            has_gap: false,
+            gap: (Vec::new(), Instant::now()),
             snapshot: Snapshot {
                 cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
                 ..Snapshot::default()
@@ -179,7 +180,9 @@ impl Dashboard {
         }
         let is_same =
             |(shown, read): &(State, Instant)| *shown == state && read.elapsed() < MAX_AGE;
-        if !self.has_gap && self.shown.as_ref().is_some_and(is_same) {
+        let (jobs, since) = &self.gap;
+        let has_gap = !jobs.is_empty() && since.elapsed() < MAX_AGE;
+        if !has_gap && self.shown.as_ref().is_some_and(is_same) {
             return Ok(false);
         }
         self.read_jobs(&state, now());
@@ -200,7 +203,7 @@ impl Dashboard {
             .chain(&waiting)
             .map(|job| job.id.as_str())
             .collect();
-        let mut has_gap = false;
+        let mut gap = Vec::new();
         let finished = self.history.jobs().iter().filter(|job| {
             let last = job.ended.map_or(job.queued, |end| end.time);
             if last <= now - KEEP || live.contains(job.id.as_str()) {
@@ -209,13 +212,17 @@ impl Dashboard {
             // A job without an end can be between two files at this moment. If its process is gone,
             // the job was killed.
             let is_over = job.ended.is_some() || !job.pid.is_some_and(sys::process_exists);
-            has_gap |= !is_over;
+            if !is_over {
+                gap.push(job.id.clone());
+            }
             is_over
         });
         let mut finished: Vec<_> = finished
             .map(|job| view(job, &mut self.lookup, FINISHED))
             .collect();
-        self.has_gap = has_gap;
+        if self.gap.0 != gap {
+            self.gap = (gap, Instant::now());
+        }
         finished.sort_by(|a, b| b.last_time().total_cmp(&a.last_time()));
 
         self.active_folder = active
@@ -785,6 +792,22 @@ mod tests {
         killed.wait().unwrap();
         assert_eq!(names(&*test.update().finished), ["killed"]);
         assert!(!test.dashboard.update_jobs().unwrap());
+    }
+
+    #[test]
+    fn a_lost_job_with_the_number_of_another_process_makes_no_lists() {
+        let _guard = crate::test_guard::needs_locks();
+        let mut test = Test::new();
+        let other = process::id() as i32;
+        test.queued("lost", "lost", other, now());
+        test.update();
+        assert!(test.dashboard.update_jobs().unwrap(), "the end can come");
+        test.dashboard.gap.1 = Instant::now().checked_sub(MAX_AGE).unwrap();
+        assert!(!test.dashboard.update_jobs().unwrap());
+        // The next killed job gets its own time.
+        test.queued("new", "new", other, now());
+        test.update();
+        assert!(test.dashboard.update_jobs().unwrap());
     }
 
     #[test]
