@@ -23,6 +23,8 @@ const REMIND: Duration = Duration::from_secs(60);
 /// After a stop, the time that a command has to end. After that, its child processes get the same
 /// time.
 const GRACE: Duration = Duration::from_secs(60);
+/// After a stop, how often the queue looks for new processes of the job.
+const WATCH: Duration = Duration::from_millis(200);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
 
@@ -155,7 +157,16 @@ fn until_ended(
     let mut killed = false;
     loop {
         let signal = match stopped {
-            Some(since) if !killed => signals.recv_timeout(grace.saturating_sub(since.elapsed())),
+            Some(since) if !killed => {
+                // A command that handles the stop can still start processes.
+                group.find_children();
+                if since.elapsed() >= grace {
+                    killed = true;
+                    group.kill();
+                    continue;
+                }
+                signals.recv_timeout(WATCH)
+            }
             _ => signals.recv().map_err(RecvTimeoutError::from),
         };
         match signal {
@@ -165,10 +176,7 @@ fn until_ended(
                 group.stop();
             }
             Ok(Signal::Ended(status)) => return Ok((status?, stopped.is_some())),
-            Err(RecvTimeoutError::Timeout) => {
-                killed = true;
-                group.kill();
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(error) => return Err(io::Error::other(error)),
         }
     }
@@ -177,15 +185,19 @@ fn until_ended(
 /// Waits until all process groups of the job are gone. After `grace`, it ends the rest by force.
 ///
 /// On macOS, a child process that starts at the instant of the stop can miss the signal. It then
-/// runs until the end of `grace`. This does not repeat the signal, because a second TERM can cut
-/// off the clean-up of the other processes.
+/// runs until the end of `grace`. The same is true for a process that starts after the stop. This
+/// does not repeat the signal, because a second TERM can cut off the clean-up of the job.
 fn finish(group: &mut Group, grace: Duration, signals: &Receiver<Signal>) {
     let began = Instant::now();
-    while group.is_alive() {
-        if began.elapsed() > grace {
+    loop {
+        group.find_children();
+        if !group.is_alive() {
+            return;
+        }
+        if began.elapsed() >= grace {
             return group.kill();
         }
-        if let Ok(Signal::Stop) = signals.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(Signal::Stop) = signals.recv_timeout(WATCH) {
             group.stop();
         }
     }
@@ -251,7 +263,10 @@ impl Drop for Record<'_> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{io::Read, process::Stdio};
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+    };
 
     /// Starts a shell that ignores TERM.
     fn start_stubborn() -> (process::Child, Group) {
@@ -283,6 +298,39 @@ mod tests {
         let (status, stopped) =
             until_ended(&mut group, Duration::from_millis(300), &signals).unwrap();
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
+    }
+
+    #[test]
+    fn a_process_group_that_starts_after_the_stop_ends_by_force() {
+        let step = "setpgrp; $| = 1; print \"$$\\n\"; sleep 30";
+        for script in [
+            // The command itself handles the stop.
+            "trap 'perl -e \"$0\"' TERM; echo ready; while :; do sleep 0.1; done",
+            // The command ends at once, and its child process handles the stop.
+            "(trap 'perl -e \"$0\"; exit' TERM; echo ready; while :; do sleep 0.1; done) & wait",
+        ] {
+            let lock = File::open("/dev/null").unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", script, step]).stdout(Stdio::piped());
+            let (mut child, mut group) = sys::start(&mut command, &lock).unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+
+            let (sender, signals) = mpsc::channel();
+            let _open = sender.clone();
+            sender.send(Signal::Stop).unwrap();
+            thread::spawn(move || sender.send(Signal::Ended(child.wait())));
+            let grace = Duration::from_secs(2);
+            until_ended(&mut group, grace, &signals).unwrap();
+            finish(&mut group, grace, &signals);
+
+            let pid = lines.next().unwrap().unwrap().parse().unwrap();
+            let began = Instant::now();
+            while sys::process_exists(pid) {
+                assert!(began.elapsed() < Duration::from_secs(10), "{script}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

@@ -37,19 +37,18 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
     Ok(())
 }
 
-/// A job with its child processes.
+/// The process groups of a job. Groups that are gone can be missing. The first one is the group of
+/// the command, until it is gone.
 #[derive(Debug)]
-pub struct Group {
-    command: Pid,
-    /// The process groups of the job that are not known to be gone. The first one is the group of
-    /// the command.
-    groups: Vec<Pid>,
-}
+pub struct Group(Vec<Pid>);
 
 impl Group {
-    /// Adds the child processes that moved to a process group of their own. Call this only while
-    /// the command runs: after that, the system does not tell whose children they were.
+    /// Adds the child processes that moved to a process group of their own. It finds a process only
+    /// while its parent runs. After that, the system does not tell whose child it was.
     pub fn find_children(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
         // If "ps" is missing or fails, the stop still reaches the group of the command.
         let Ok(out) = Command::new("ps")
             .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
@@ -59,16 +58,16 @@ impl Group {
             return;
         };
         let table = String::from_utf8_lossy(&out.stdout);
-        let command = self.command.as_raw_pid();
+        let known: Vec<_> = self.0.iter().map(|group| group.as_raw_pid()).collect();
         let own = getpgrp().as_raw_pid();
-        for group in groups_below(&table, command) {
+        for group in groups_below(&table, &known) {
             // A stop must never reach the group of this process.
             if group > 1
                 && group != own
                 && let Some(group) = Pid::from_raw(group)
-                && !self.groups.contains(&group)
+                && !self.0.contains(&group)
             {
-                self.groups.push(group);
+                self.0.push(group);
             }
         }
     }
@@ -88,21 +87,21 @@ impl Group {
     /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
     /// system can give their numbers to other processes.
     pub fn is_alive(&mut self) -> bool {
-        self.groups
+        self.0
             .retain(|group| test_kill_process_group(*group).is_ok());
-        !self.groups.is_empty()
+        !self.0.is_empty()
     }
 
     fn send(&self, signal: Signal) {
-        for group in &self.groups {
+        for group in &self.0 {
             let _ = kill_process_group(*group, signal);
         }
     }
 }
 
-/// The process groups of all child processes of `command`, also of the children of its children.
-/// Each line of `table` has the numbers of a process, its parent and its group.
-fn groups_below(table: &str, command: i32) -> BTreeSet<i32> {
+/// The process groups of all child processes of the groups in `known`, also of the children of their
+/// children. Each line of `table` has the numbers of a process, its parent and its group.
+fn groups_below(table: &str, known: &[i32]) -> BTreeSet<i32> {
     let rows: Vec<[i32; 3]> = table
         .lines()
         .filter_map(|line| {
@@ -112,8 +111,12 @@ fn groups_below(table: &str, command: i32) -> BTreeSet<i32> {
         })
         .collect();
     let mut groups = BTreeSet::new();
-    let mut seen = BTreeSet::from([command]);
-    let mut open = vec![command];
+    let mut open: Vec<i32> = rows
+        .iter()
+        .filter(|row| known.contains(&row[2]))
+        .map(|row| row[0])
+        .collect();
+    let mut seen: BTreeSet<i32> = open.iter().copied().collect();
     while let Some(parent) = open.pop() {
         for [pid, _, group] in rows.iter().filter(|row| row[1] == parent) {
             if seen.insert(*pid) {
@@ -139,11 +142,7 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     // "posix_spawnp". On Linux, only "execvp" runs a script without a "#!" line in the shell.
     unsafe { command.pre_exec(|| Ok(())) };
     let child = command.spawn()?;
-    let command = Pid::from_child(&child);
-    let group = Group {
-        command,
-        groups: vec![command],
-    };
+    let group = Group(vec![Pid::from_child(&child)]);
     Ok((child, group))
 }
 
@@ -225,8 +224,12 @@ mod tests {
     fn groups_below_follows_children_of_children() {
         let table = "    1     0     1\n   10     1    10\n   11    10    10\n\
                         12    11    12\n   13    12    12\n   20     1    20\n";
-        assert_eq!(groups_below(table, 10), BTreeSet::from([10, 12]));
-        assert_eq!(groups_below(table, 20), BTreeSet::new());
-        assert_eq!(groups_below("no table", 10), BTreeSet::new());
+        assert_eq!(groups_below(table, &[10]), BTreeSet::from([12]));
+        // The process 10 is gone, but its group still has the process 11.
+        let rest = table.split_once("\n   11").unwrap().1;
+        let rest = format!("   11{}", rest.replace("    10    10", "     1    10"));
+        assert_eq!(groups_below(&rest, &[10]), BTreeSet::from([12]));
+        assert_eq!(groups_below(table, &[20]), BTreeSet::new());
+        assert_eq!(groups_below("no table", &[10]), BTreeSet::new());
     }
 }
