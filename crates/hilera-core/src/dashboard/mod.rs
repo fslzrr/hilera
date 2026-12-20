@@ -17,6 +17,8 @@ use std::{
 };
 
 pub use estimate::Schedule;
+#[cfg(test)]
+pub(crate) use job::tests::view as sample_job;
 pub use job::{JobType, JobView, Outcome, Thread};
 pub use load::{LoadPoint, SPAN as LOAD_SPAN, describe as describe_load};
 pub use text::{clock, duration};

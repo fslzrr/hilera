@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
+use super::duration;
 use crate::End;
 
 /// A job of any state, with the facts that the log does not have.
@@ -191,6 +192,16 @@ impl JobView {
         }
     }
 
+    /// The time that the active job still needs, for example "about 5 min left".
+    pub fn time_left(&self, now: f64) -> String {
+        let ran = now - self.started.unwrap_or(now);
+        match self.expected.map(|time| time - ran) {
+            None => "usual time not known".into(),
+            Some(left) if left > 0.0 => format!("about {} left", duration(left)),
+            Some(_) => "longer than usual".into(),
+        }
+    }
+
     /// The time from the start to the end, in seconds.
     pub fn run_time(&self) -> Option<f64> {
         Some(self.ended?.time - self.started?)
@@ -212,7 +223,7 @@ pub(super) fn thread_text(thread: Option<&Thread>) -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn view(name: &str) -> JobView {

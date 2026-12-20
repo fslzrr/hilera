@@ -3,8 +3,12 @@
 //!
 //! - `live` finds the facts on its own thread and gives them to GPUI.
 //! - `window` has the content of the window.
+//! - `tray` has the icon in the tray, with its menu.
+//! - `cancel` stops jobs.
 
+mod cancel;
 mod live;
+mod tray;
 mod window;
 
 use std::{panic, process};
@@ -15,7 +19,9 @@ use gpui::{
 };
 use hilera_core::{Paths, say};
 
+use cancel::Cancels;
 use live::Live;
+use tray::Tray;
 use window::MainWindow;
 
 const NAME: &str = "Hilera";
@@ -48,13 +54,15 @@ pub fn run(paths: Paths) -> Result<(), String> {
     }));
     app.run(move |cx| {
         panic::set_hook(usual);
-        Live::start(paths, cx);
+        Live::start(paths.clone(), cx);
+        Cancels::start(paths, cx);
         cx.set_global(LastWindow::default());
         set_commands(cx);
+        Tray::start(cx);
         // Without a tray icon, nobody can open the window again on Linux.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            if cx.windows().is_empty() && !Tray::is_visible(cx) {
+                quit(cx);
             }
         })
         .detach();
@@ -69,8 +77,15 @@ fn has_display() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// Ends the app. The queue and its jobs continue.
+fn quit(cx: &mut App) {
+    // On macOS, the code after `run` does not run, so the icon must go now.
+    Tray::remove(cx);
+    cx.quit();
+}
+
 fn set_commands(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| quit(cx));
     let (quit, close) = if cfg!(target_os = "macos") {
         ("cmd-q", "cmd-w")
     } else {
@@ -118,6 +133,8 @@ fn show_window(cx: &mut App) {
             }),
             Err(error) => {
                 say!("cannot open a window: {error:#}");
+                // The app also ends if it has an icon in the tray. Without a window, nobody sees this
+                // message, and the next start of the app shows it in the terminal.
                 // On macOS, "quit" ends the process with code 0, and "run" does not return.
                 process::exit(1);
             }

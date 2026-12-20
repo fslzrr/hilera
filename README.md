@@ -22,8 +22,7 @@ Do not use `kill -9` to stop a job, because its command then continues to run.
 - `hilera-dashboard.html`: the live page.
 - `crates/hilera`: the command-line tool in Rust.
 - `crates/hilera-core`: the Rust library that the command-line tool and the app share.
-- `crates/hilera-app`: the window, with GPUI. Only the command `hilera app` uses it.
-- `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
+- `crates/hilera-app`: the window and the tray icon, with GPUI. Only the command `hilera app` uses it.
 
 The first three files must stay in the same folder.
 
@@ -31,7 +30,15 @@ The first three files must stay in the same folder.
 
 The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
-The command `hilera app` runs until you close the window. To continue to use the terminal, start `hilera app &`. On some Linux desktops with Wayland, for example GNOME, the window can have no title bar and no close button: use Control-W to close it or Control-Q to quit.
+To cancel an active or waiting job, click the job and then click "Cancel Job". If the job is active, the window asks you first. The app does not wait for the end of the job, so you can continue to use the window.
+
+The app also has an icon in the tray, which is the menu bar on macOS. Its menu shows the active job, the time that this job still needs, and the number of waiting jobs. If you close the window, the app continues to run. To open the window again, click "Open Window" in the menu of the icon. On macOS, you can also click the app in the Dock.
+
+To quit the app, click "Quit Hilera" in the menu, or press Command-Q on macOS or Control-Q on Linux in the window. The queue and its jobs then continue. The command `hilera app` runs until you quit the app. To continue to use the terminal, start `hilera app &`.
+
+On some Linux desktops with Wayland, for example GNOME, the window can have no title bar and no close button: use Control-W to close it or Control-Q to quit the app.
+
+On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon stops while the window is closed, the app opens the window after 10 seconds.
 
 The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. On Linux, the CPU use of a process is the mean value since its start.
 
