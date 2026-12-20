@@ -16,6 +16,7 @@ fn main() -> ExitCode {
     let code = match args.as_slice() {
         [only] if only == "status" => status(&queue).map(|()| 0),
         [only] if only == "dashboard" => dashboard(&queue),
+        [only] if only == "app" => Ok(app(queue.paths)),
         [first, rest @ ..] if first == "cancel" => match rest {
             [which] => cancel(&queue, &which.to_string_lossy()),
             // A job name without quotes must not start a job with the name "cancel".
@@ -41,7 +42,7 @@ fn main() -> ExitCode {
 fn wrong_use() -> u8 {
     let _ = writeln!(
         io::stderr(),
-        "Use: hilera [--low] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard"
+        "Use: hilera [--low] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard  |  hilera app"
     );
     2
 }
@@ -96,6 +97,24 @@ fn cancel(queue: &Queue, which: &str) -> io::Result<u8> {
             Ok(1)
         }
     }
+}
+
+/// Opens the window. This is the only command that starts GPUI.
+#[cfg(feature = "app")]
+fn app(paths: Paths) -> u8 {
+    match hilera_app::run(paths) {
+        Ok(()) => 0,
+        Err(error) => {
+            say!("{error}");
+            1
+        }
+    }
+}
+
+#[cfg(not(feature = "app"))]
+fn app(_: Paths) -> u8 {
+    say!("cannot open a window: this program was built without the app");
+    1
 }
 
 /// Starts the Python server of the web page. Its file must be in the same folder as this binary.

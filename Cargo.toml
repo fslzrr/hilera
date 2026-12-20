@@ -10,8 +10,15 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+hilera-app = { path = "crates/hilera-app" }
 hilera-core = { path = "crates/hilera-core" }
+futures = "0.3"
+# These two must have the same version.
+gpui = "=0.3.0"
+# runtime_shaders: the build then does not need the Metal Toolchain of Xcode.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 libc = "0.2"
+notify = "9"
 regex-lite = "0.1"
 # bundled: the build and the binary then do not need a SQLite library on the system.
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -19,3 +26,7 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 serde_json = "1"
 signal-hook = "0.4"
 tempfile = "3"
+
+# GPUI has many crates. Their debug information only makes the builds slower.
+[profile.dev.package."*"]
+debug = false

@@ -1,5 +1,5 @@
-# The one binary that the user installs. The app joins it later as an optional dependency behind a
-# Cargo feature. A build without that feature must not link GPUI, so that it starts on a server.
+# The one binary that the user installs. A build without the feature "app" does not link GPUI, so it
+# also starts on a server that has no libraries for windows.
 [package]
 name = "hilera"
 version.workspace = true
@@ -10,7 +10,12 @@ publish.workspace = true
 name = "hilera"
 path = "src/main.rs"
 
+[features]
+default = ["app"]
+app = ["dep:hilera-app"]
+
 [dependencies]
+hilera-app = { workspace = true, optional = true }
 hilera-core.workspace = true
 
 [dev-dependencies]
