@@ -32,7 +32,7 @@ The Rust version is different in these points:
 
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
-- After `kill -9` of the active `mac-queue` process, the next job waits until the old command and its child processes end. To find these processes, use `lsof /tmp/reprise-mac-queue/lock`. After a normal end, a background process of the command does not block the queue.
+- After `kill -9` of the active `mac-queue` process, the next job waits until the old command and its child processes end. To find these processes, use `lsof /tmp/reprise-mac-queue/lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
 The code that differs per operating system is in `crates/mac-queue-core/src/sys`.
@@ -45,7 +45,7 @@ GitHub Actions runs these checks on macOS and Linux for each pull request and ea
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
-cargo test --workspace --locked
+cargo test --workspace --locked --no-fail-fast
 ```
 
 ## Data and configuration

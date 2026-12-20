@@ -36,4 +36,4 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast

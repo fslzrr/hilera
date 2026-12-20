@@ -117,10 +117,7 @@ impl Job {
     ) -> io::Result<bool> {
         let mut told: Option<Instant> = None;
         loop {
-            let tickets = queue.tickets().map_err(|error| {
-                let dir = queue.paths.dir.display();
-                io::Error::other(format!("cannot read {dir}: {}", reason(&error)))
-            })?;
+            let tickets = queue.tickets()?;
             if tickets.first().is_some_and(|first| first == id) {
                 match lock.try_lock() {
                     Ok(()) => return Ok(matches!(signals.try_recv(), Err(TryRecvError::Empty))),

@@ -196,6 +196,21 @@ fn a_script_without_a_first_line_runs_in_the_shell() {
 }
 
 #[test]
+fn a_caller_that_ignores_chld_gets_the_exit_code() {
+    let queue = Queue::new();
+    let queue_command = queue.command(&["a job", "sh", "-c", "exit 3"]);
+    let mut command = Command::new("perl");
+    command
+        .args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV"])
+        .arg(queue_command.get_program())
+        .args(queue_command.get_args())
+        .env("MAC_QUEUE_DIR", queue.0.path())
+        .env_remove("MAC_QUEUE_LOG")
+        .env_remove("MAC_QUEUE_HELD");
+    assert_eq!(command.output().unwrap().status.code(), Some(3));
+}
+
+#[test]
 fn events_have_the_format_of_the_perl_tool() {
     let queue = Queue::new();
     let out = queue

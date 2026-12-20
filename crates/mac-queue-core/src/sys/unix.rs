@@ -6,6 +6,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, ExitStatus},
+    sync::Arc,
     thread,
 };
 
@@ -14,7 +15,8 @@ use rustix::{
     process::{Pid, Signal, kill_process_group, test_kill_process, test_kill_process_group},
 };
 use signal_hook::{
-    consts::{SIGHUP, SIGINT, SIGTERM},
+    consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
+    flag,
     iterator::Signals,
 };
 
@@ -52,7 +54,14 @@ impl Group {
 /// The group exists when this function returns. A stop after that reaches the whole job.
 pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     fcntl_setfd(lock, FdFlags::empty())?;
-    let child = command.process_group(0).spawn()?;
+    // If the caller ignores CHLD, Linux throws the exit code of the command away. A handler
+    // prevents that. The command itself gets the default again.
+    flag::register(SIGCHLD, Arc::default())?;
+    command.process_group(0);
+    // SAFETY: the function does nothing. It makes the standard library use "execvp" in place of
+    // "posix_spawnp". On Linux, only "execvp" runs a script without a "#!" line in the shell.
+    unsafe { command.pre_exec(|| Ok(())) };
+    let child = command.spawn()?;
     let group = Group(Pid::from_child(&child));
     Ok((child, group))
 }

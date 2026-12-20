@@ -5,7 +5,7 @@ use std::{
     process,
 };
 
-use crate::{Paths, events::now, sys};
+use crate::{Paths, events::now, reason, sys};
 
 /// The folder that all `mac-queue` processes share.
 ///
@@ -57,7 +57,11 @@ impl Queue {
     /// The tickets in order. This deletes the tickets of jobs that are gone.
     pub(crate) fn tickets(&self) -> io::Result<Vec<String>> {
         let mut tickets = Vec::new();
-        for entry in fs::read_dir(&self.paths.dir)? {
+        let entries = fs::read_dir(&self.paths.dir).map_err(|error| {
+            let dir = self.paths.dir.display();
+            io::Error::other(format!("cannot read {dir}: {}", reason(&error)))
+        })?;
+        for entry in entries {
             let Ok(id) = entry?.file_name().into_string() else {
                 continue;
             };
