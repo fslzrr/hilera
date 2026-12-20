@@ -173,7 +173,9 @@ impl MainWindow {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_between()
+                    .gap_x_3()
                     .pb_2()
                     .child(heading("Last 12 hours"))
                     .child(div().text_size(px(13.)).text_color(theme.soft).child(text)),

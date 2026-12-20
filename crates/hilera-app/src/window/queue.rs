@@ -175,7 +175,9 @@ impl MainWindow {
             .child(
                 div()
                     .flex_none()
-                    .w(px(20.))
+                    // The number of a waiting job can have more than one digit.
+                    .min_w(px(28.))
+                    .whitespace_nowrap()
                     .text_size(px(17.))
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .text_color(mark_color)

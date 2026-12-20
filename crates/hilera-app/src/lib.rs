@@ -7,6 +7,8 @@
 mod live;
 mod window;
 
+use std::{panic, process};
+
 use gpui::{
     AnyWindowHandle, App, Bounds, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
     WindowBounds, WindowOptions, actions, prelude::*, px, size,
@@ -34,7 +36,18 @@ pub fn run(paths: Paths) -> Result<(), String> {
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     // On macOS, this is a click on the icon in the Dock.
     app.on_reopen(show_window);
+    // GPUI connects to the display at the start of "run", and it panics if the display does not
+    // answer. Nothing else runs at that time, so this can end the program.
+    let usual = panic::take_hook();
+    panic::set_hook(Box::new(|info| {
+        let reason = info
+            .payload_as_str()
+            .unwrap_or("the display does not answer");
+        say!("cannot open a window: {reason}");
+        process::exit(1);
+    }));
     app.run(move |cx| {
+        panic::set_hook(usual);
         Live::start(paths, cx);
         cx.set_global(LastWindow::default());
         set_commands(cx);
@@ -85,7 +98,8 @@ fn show_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(760.), px(480.))),
+        // A smaller window has no space for the load chart and the name of the active job.
+        window_min_size: Some(size(px(900.), px(640.))),
         titlebar: Some(TitlebarOptions {
             title: Some(NAME.into()),
             ..Default::default()

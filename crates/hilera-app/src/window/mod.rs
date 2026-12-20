@@ -169,7 +169,8 @@ impl Render for MainWindow {
                     .flex()
                     .flex_grow(5.)
                     .flex_basis(px(0.))
-                    .min_h_0()
+                    // The load chart needs this. The list of finished jobs can be lower.
+                    .min_h(px(310.))
                     .gap_3()
                     .child(
                         div()

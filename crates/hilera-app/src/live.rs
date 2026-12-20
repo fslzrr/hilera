@@ -2,10 +2,12 @@
 //! "ps" never stops the window.
 
 use std::{
+    fs,
+    os::unix::fs::MetadataExt,
     path::Path,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use futures::{
@@ -85,9 +87,13 @@ fn collect(paths: Paths, updates: &UnboundedSender<Update>) {
     let (changed, changes) = mpsc::channel();
     let mut dashboard = Dashboard::new(paths.clone());
     // If the system cannot watch the files, the changes come with the next measurement.
-    let _watcher = watch(&paths, changed.clone());
+    let mut watch = Watch::new(paths, changed);
     let mut measured: Option<Instant> = None;
     loop {
+        let must_measure = measured.is_none_or(|at| at.elapsed() >= MEASURE);
+        if must_measure {
+            watch.renew();
+        }
         let jobs = dashboard.update_jobs();
         let has_failed = jobs.is_err();
         let update = match jobs {
@@ -98,7 +104,7 @@ fn collect(paths: Paths, updates: &UnboundedSender<Update>) {
         if update.is_some_and(|update| updates.unbounded_send(update).is_err()) {
             return;
         }
-        if measured.is_none_or(|at| at.elapsed() >= MEASURE) {
+        if must_measure {
             measured = Some(Instant::now());
             dashboard.measure();
             let is_lost = !has_failed
@@ -116,37 +122,76 @@ fn collect(paths: Paths, updates: &UnboundedSender<Update>) {
 
 /// Waits for a change of the files, but not longer than `limit`.
 fn wait(changes: &Receiver<()>, limit: Duration) {
-    match changes.recv_timeout(limit) {
-        Ok(()) => {
-            thread::sleep(SETTLE);
-            while changes.try_recv().is_ok() {}
-        }
-        Err(RecvTimeoutError::Timeout) => {}
-        Err(RecvTimeoutError::Disconnected) => thread::sleep(limit),
+    if changes.recv_timeout(limit).is_ok() {
+        thread::sleep(SETTLE);
+        while changes.try_recv().is_ok() {}
     }
 }
 
 /// Sends a message for each change in the folder of the queue and in the folder of the log.
-fn watch(paths: &Paths, changed: Sender<()>) -> notify::Result<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        // On Linux, a read is an event too. This app reads the files, so it must ignore these.
-        if !event.is_ok_and(|event| matches!(event.kind, EventKind::Access(_))) {
-            let _ = changed.send(());
+struct Watch {
+    paths: Paths,
+    changed: Sender<()>,
+    watcher: Option<RecommendedWatcher>,
+    /// The folders that `watcher` watches.
+    folders: [Option<Folder>; 2],
+}
+
+/// The numbers of a folder and the time when it was made. If somebody deletes a folder and makes it
+/// again, the new one can have the same numbers.
+type Folder = (u64, u64, Option<SystemTime>);
+
+impl Watch {
+    fn new(paths: Paths, changed: Sender<()>) -> Self {
+        Self {
+            paths,
+            changed,
+            watcher: None,
+            folders: [None; 2],
         }
-    })?;
-    let log = paths.log.parent().unwrap_or(Path::new("."));
-    // One of the folders can be missing. The other one is still useful.
-    let queue = watcher.watch(&paths.dir, RecursiveMode::NonRecursive);
-    if log != paths.dir {
-        let _ = watcher.watch(log, RecursiveMode::NonRecursive);
     }
-    queue.map(|()| watcher)
+
+    /// Starts to watch the folders. It does nothing if it watches them already. After somebody
+    /// deleted a folder, the system does not watch the new folder with the same name.
+    fn renew(&mut self) {
+        let log = self.paths.log.parent().unwrap_or(Path::new("."));
+        let paths = [self.paths.dir.as_path(), log];
+        let mut folders = paths.map(folder);
+        if self.watcher.is_some() && self.folders == folders {
+            return;
+        }
+        let changed = self.changed.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // On Linux, a read is an event too. This app reads the files, so it must ignore these.
+            if !event.is_ok_and(|event| matches!(event.kind, EventKind::Access(_))) {
+                let _ = changed.send(());
+            }
+        });
+        self.watcher = watcher.ok();
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        // One of the folders can be missing. The other one is still useful.
+        for (n, path) in paths.into_iter().enumerate() {
+            let is_second_name = n == 1 && paths[0] == paths[1];
+            if !is_second_name && watcher.watch(path, RecursiveMode::NonRecursive).is_err() {
+                // The next call tries it again if the folder exists.
+                folders[n] = None;
+            }
+        }
+        self.folders = folders;
+    }
+}
+
+fn folder(path: &Path) -> Option<Folder> {
+    let data = fs::metadata(path).ok()?;
+    Some((data.dev(), data.ino(), data.created().ok()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, sync::mpsc::TryRecvError};
+    use std::sync::mpsc::TryRecvError;
 
     #[test]
     fn a_change_of_the_queue_or_the_log_comes_at_once() {
@@ -158,7 +203,8 @@ mod tests {
         };
         fs::create_dir(&paths.dir).unwrap();
         let (changed, changes) = mpsc::channel();
-        let _watcher = watch(&paths, changed).unwrap();
+        let mut watch = Watch::new(paths.clone(), changed);
+        watch.renew();
         let limit = Duration::from_secs(20);
         let quiet = || {
             while changes.recv_timeout(Duration::from_millis(500)).is_ok() {}
@@ -174,6 +220,19 @@ mod tests {
         fs::read_dir(&paths.dir).unwrap().count();
         thread::sleep(Duration::from_millis(500));
         assert_eq!(changes.try_recv(), Err(TryRecvError::Empty), "only a read");
+
+        fs::remove_dir_all(&paths.dir).unwrap();
+        watch.renew();
+        quiet();
+        fs::write(&paths.log, "b").unwrap();
+        changes
+            .recv_timeout(limit)
+            .expect("the log changed while the queue folder was missing");
+        fs::create_dir(&paths.dir).unwrap();
+        watch.renew();
+        quiet();
+        fs::write(paths.dir.join("active"), "b").unwrap();
+        changes.recv_timeout(limit).expect("the new folder changed");
     }
 
     #[test]

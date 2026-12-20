@@ -31,7 +31,7 @@ The first three files must stay in the same folder.
 
 The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
-The command `hilera app` runs until you close the window. To continue to use the terminal, start `hilera app &`.
+The command `hilera app` runs until you close the window. To continue to use the terminal, start `hilera app &`. On some Linux desktops with Wayland, for example GNOME, the window can have no title bar and no close button: use Control-W to close it or Control-Q to quit.
 
 The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. On Linux, the CPU use of a process is the mean value since its start.
 
@@ -52,7 +52,11 @@ mv hilera.new hilera
 
 The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. A pull of the repository does not update `hilera`.
 
-On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, build with `--no-default-features`. This program has no window and does not need these packages.
+On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
+
+```sh
+cargo build --release --locked -p hilera --no-default-features
+```
 
 To keep a way back, copy `hilera` to another name before you replace it. To go back, copy that file to `hilera.new` and run the `mv` command.
 
