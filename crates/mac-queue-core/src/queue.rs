@@ -7,9 +7,14 @@ use std::{
 
 use crate::{Paths, events::now, reason, sys};
 
+/// A job that waited this long goes to the front, in seconds. Without this limit, a low job can wait
+/// as long as new normal jobs come.
+const MAX_WAIT: f64 = 20.0 * 60.0;
+
 /// The folder that all `mac-queue` processes share.
 ///
-/// - A ticket is a file for a waiting job. Its name gives the order: `<class>-<time>-<process>`.
+/// - A ticket is a file for a waiting job. Its name is `<class>-<time>-<process>`. The class is 0 for
+///   a normal job and 1 for a low job. The class and the time give the order.
 ///   Its process holds a file lock on it, and the system releases that lock when the process ends.
 /// - `lock` is held while a job runs.
 /// - `active` describes the job that runs. Its process holds a file lock on it, as on a ticket.
@@ -78,7 +83,7 @@ impl Queue {
                 let _ = fs::remove_file(path);
             }
         }
-        tickets.sort();
+        sort(&mut tickets, now());
         Ok(tickets)
     }
 
@@ -129,6 +134,25 @@ impl Queue {
     }
 }
 
+/// Puts the tickets in the order in which the jobs run:
+///
+/// 1. the jobs that waited `MAX_WAIT`, normal and low
+/// 2. the other normal jobs
+/// 3. the other low jobs
+///
+/// In each group, the job that came first goes first.
+fn sort(tickets: &mut [String], now: f64) {
+    tickets.sort_by_cached_key(|id| {
+        let mut parts = id.splitn(3, '-');
+        let class = parts.next().unwrap_or_default().to_string();
+        let time = parts.next().unwrap_or_default().to_string();
+        let is_late = time.parse().is_ok_and(|time: f64| now - time >= MAX_WAIT);
+        // All times have the same number of digits, so their texts have the right order.
+        let group = if is_late { String::new() } else { class };
+        (group, time, id.clone())
+    });
+}
+
 /// The process number in the name of a ticket, or `None` if the file is not a ticket.
 pub(crate) fn ticket_pid(id: &str) -> Option<i32> {
     let rest = id.strip_prefix("0-").or_else(|| id.strip_prefix("1-"))?;
@@ -144,6 +168,42 @@ pub(crate) fn is_locked(file: &File) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sorts tickets with these classes and waits. Each wait is in seconds.
+    fn sorted<const N: usize>(mut jobs: [(u8, f64); N]) -> [(u8, f64); N] {
+        const NOW: f64 = 1_800_000_000.0;
+        let id = |(class, wait): (u8, f64)| format!("{class}-{:017.6}-7", NOW - wait);
+        let mut tickets = jobs.map(id);
+        sort(&mut tickets, NOW);
+        jobs.sort_by_key(|job| tickets.iter().position(|ticket| *ticket == id(*job)));
+        jobs
+    }
+
+    #[test]
+    fn normal_jobs_go_before_low_jobs_and_each_group_keeps_its_order() {
+        assert_eq!(
+            sorted([(1, 900.0), (0, 10.0), (1, 5.0), (0, 600.0)]),
+            [(0, 600.0), (0, 10.0), (1, 900.0), (1, 5.0)]
+        );
+    }
+
+    #[test]
+    fn a_job_that_waited_20_minutes_goes_to_the_front() {
+        assert_eq!(
+            sorted([(0, 1199.0), (1, 1200.0)]),
+            [(1, 1200.0), (0, 1199.0)]
+        );
+        assert_eq!(
+            sorted([(1, 1199.0), (0, 1.0)]),
+            [(0, 1.0), (1, 1199.0)],
+            "the limit is not reached yet"
+        );
+        assert_eq!(
+            sorted([(0, 1300.0), (0, 5.0), (1, 1250.0), (1, 6000.0)]),
+            [(1, 6000.0), (0, 1300.0), (1, 1250.0), (0, 5.0)],
+            "after the limit, only the time counts"
+        );
+    }
 
     #[test]
     fn only_tickets_have_a_process_number() {
