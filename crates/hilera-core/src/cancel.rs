@@ -103,16 +103,41 @@ impl Queue {
             return Ok(());
         }
         // The job can start after the caller got the entry, or just before the stop reaches it.
-        match self.active_entry() {
-            Some(active) if active.pid == entry.pid && active.name == entry.name => {
+        match self.started(entry) {
+            Some(active) => {
                 // A second stop can cut off the clean-up of the job.
                 if !stopped {
                     sys::stop(active.pid)?;
                 }
                 until_unlocked(&active.file)
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
+    }
+
+    /// As `cancel`, but only for a job that waits. If the job is active now, this returns false and
+    /// sends no signal. A job that starts in the instant before the signal still stops.
+    pub fn cancel_waiting(&self, entry: &Entry) -> io::Result<bool> {
+        // A job that starts writes "active" before it releases its ticket. So this reads "active"
+        // after the ticket, and it cannot miss that job.
+        let waits = is_locked(&entry.file);
+        if entry.active || self.started(entry).is_some() {
+            return Ok(false);
+        }
+        if waits {
+            sys::stop(entry.pid)?;
+            until_unlocked(&entry.file)?;
+            if let Some(active) = self.started(entry) {
+                until_unlocked(&active.file)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The entry of a job that waited before and is active now.
+    fn started(&self, entry: &Entry) -> Option<Entry> {
+        self.active_entry()
+            .filter(|active| active.pid == entry.pid && active.name == entry.name)
     }
 
     fn active_entry(&self) -> Option<Entry> {
@@ -224,6 +249,43 @@ mod tests {
         });
         queue.cancel(&entries[0]).unwrap();
         assert_eq!(end.join().unwrap().signal(), Some(15));
+    }
+
+    #[test]
+    fn cancel_waiting_does_not_stop_a_job_that_started() {
+        let _guard = crate::test_guard::starts_processes();
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue(&dir);
+        let mut job = start_sleep();
+        let pid = job.id();
+        let id = format!("0-1.0-{pid}");
+        let ticket = write_locked(&queue, &id, "a job\n");
+        let entry = queue.entries().unwrap().remove(0);
+
+        // At first the job has both files, and then only "active".
+        let active = write_locked(&queue, "active", &format!("{pid}\t1.0\ta job"));
+        assert!(!queue.cancel_waiting(&entry).unwrap());
+        fs::remove_file(queue.paths.dir.join(&id)).unwrap();
+        ticket.unlock().unwrap();
+        assert!(!queue.cancel_waiting(&entry).unwrap());
+        let active_entry = queue.entries().unwrap().remove(0);
+        assert!(!queue.cancel_waiting(&active_entry).unwrap());
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert!(job.try_wait().unwrap().is_none(), "it still runs");
+
+        // Another job is active, and this one waits.
+        fs::remove_file(queue.paths.dir.join("active")).unwrap();
+        active.unlock().unwrap();
+        let ticket = write_locked(&queue, &id, "a job\n");
+        let entry = queue.entries().unwrap().remove(0);
+        let end = thread::spawn(move || {
+            let status = job.wait().unwrap();
+            ticket.unlock().unwrap();
+            status
+        });
+        assert!(queue.cancel_waiting(&entry).unwrap());
+        assert_eq!(end.join().unwrap().signal(), Some(15));
+        assert!(queue.cancel_waiting(&entry).unwrap(), "it ended before");
     }
 
     #[test]

@@ -28,10 +28,14 @@ const NAME: &str = "Hilera";
 
 actions!(hilera, [CloseWindow, Quit]);
 
-/// The window that is open or was open last.
+/// The state of the main window. The app has one window at most.
 #[derive(Default)]
-struct LastWindow(Option<AnyWindowHandle>);
-impl Global for LastWindow {}
+struct Main {
+    /// The window that is open or was open last.
+    window: Option<AnyWindowHandle>,
+    is_opening: bool,
+}
+impl Global for Main {}
 
 /// Runs the app until the user quits it. It returns an error if the app cannot start.
 pub fn run(paths: Paths) -> Result<(), String> {
@@ -56,7 +60,7 @@ pub fn run(paths: Paths) -> Result<(), String> {
         panic::set_hook(usual);
         Live::start(paths.clone(), cx);
         Cancels::start(paths, cx);
-        cx.set_global(LastWindow::default());
+        cx.set_global(Main::default());
         set_commands(cx);
         Tray::start(cx);
         // Without a tray icon, nobody can open the window again on Linux.
@@ -104,12 +108,17 @@ fn set_commands(cx: &mut App) {
 
 /// Opens the window, or brings it to the front if it is already open.
 fn show_window(cx: &mut App) {
-    if let Some(window) = cx.global::<LastWindow>().0
+    let main = cx.global_mut::<Main>();
+    if main.is_opening {
+        return;
+    }
+    if let Some(window) = main.window
         && window.update(cx, |_, w, _| w.activate_window()).is_ok()
     {
         cx.activate(true);
         return;
     }
+    cx.global_mut::<Main>().is_opening = true;
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -128,7 +137,10 @@ fn show_window(cx: &mut App) {
         });
         match opened.await {
             Ok(window) => cx.update(|cx| {
-                cx.set_global(LastWindow(Some(window.into())));
+                cx.set_global(Main {
+                    window: Some(window.into()),
+                    is_opening: false,
+                });
                 cx.activate(true);
             }),
             Err(error) => {
@@ -141,4 +153,37 @@ fn show_window(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use hilera_core::dashboard::Snapshot;
+
+    #[test]
+    fn two_requests_at_the_same_time_open_one_window() {
+        let cx = TestAppContext::single();
+        let dir = std::path::PathBuf::from("/dev/null/queue");
+        let log = dir.join("events.jsonl");
+        cx.update(|cx| {
+            Live::set(Snapshot::default(), cx);
+            Cancels::start(Paths { dir, log }, cx);
+            cx.set_global(Main::default());
+            show_window(cx);
+            show_window(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(show_window);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+
+        let window = cx.windows()[0];
+        cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.update(show_window);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "it opens again");
+    }
 }

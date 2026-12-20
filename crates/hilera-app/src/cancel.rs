@@ -156,11 +156,15 @@ fn key(job: &JobView) -> Option<Key> {
 /// stops an active job only if `also_active` is true.
 fn cancel(paths: Paths, job: &JobView, also_active: bool) -> io::Result<Answer> {
     let queue = Queue::open(paths);
-    match queue.find(job)? {
-        Some(entry) if entry.active && !also_active => Ok(Answer::IsActive),
-        Some(entry) => queue.cancel(&entry).map(|()| Answer::Ended),
-        None => Ok(Answer::Ended),
+    let Some(entry) = queue.find(job)? else {
+        return Ok(Answer::Ended);
+    };
+    if also_active {
+        queue.cancel(&entry)?;
+    } else if !queue.cancel_waiting(&entry)? {
+        return Ok(Answer::IsActive);
     }
+    Ok(Answer::Ended)
 }
 
 #[cfg(all(test, unix))]

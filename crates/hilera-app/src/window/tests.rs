@@ -3,7 +3,10 @@
 
 use std::{env, sync::Arc};
 
-use gpui::{HeadlessAppContext, InputEvent, WindowHandle, px, size};
+use gpui::{
+    HeadlessAppContext, InputEvent, Modifiers, MouseDownEvent, MouseUpEvent, TestAppContext,
+    VisualTestContext, WindowHandle, px, size,
+};
 use hilera_core::{
     End, Paths,
     dashboard::{Active, JobType, JobView, LoadPoint, Outside, Snapshot, Step, Thread, Usage},
@@ -117,6 +120,13 @@ fn sample() -> Snapshot {
     }
 }
 
+fn start_cancels(cx: &mut App) {
+    // No queue can exist here, so a cancel always fails.
+    let dir = std::path::PathBuf::from("/dev/null/queue");
+    let log = dir.join("events.jsonl");
+    Cancels::start(Paths { dir, log }, cx);
+}
+
 fn open(snapshot: Snapshot) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
     // The platform of GPUI has a text system too, but on macOS it works only on the main thread.
     #[cfg(target_os = "macos")]
@@ -134,10 +144,7 @@ fn open(snapshot: Snapshot) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
     });
     cx.update(|cx| {
         Live::set(snapshot, cx);
-        // No queue can exist here, so a cancel always fails.
-        let dir = std::path::PathBuf::from("/dev/null/queue");
-        let log = dir.join("events.jsonl");
-        Cancels::start(Paths { dir, log }, cx);
+        start_cancels(cx);
     });
     let window = cx
         .open_window(size(px(1180.), px(860.)), |window, cx| {
@@ -263,6 +270,68 @@ fn the_keyboard_can_cancel_the_active_job() {
         matches!(state, Some(State::Stops | State::Failed(_))),
         "Stop Job: {state:?}"
     );
+}
+
+#[test]
+fn a_click_never_cancels_a_job_that_moved_under_the_mouse() {
+    let mut cx = TestAppContext::single();
+    let mut snapshot = sample();
+    snapshot.active = None;
+    snapshot.waiting = vec![job(2, "two"), job(3, "three")];
+    let (two, three) = (job(2, "two"), job(3, "three"));
+    cx.update(|cx| {
+        Live::set(snapshot.clone(), cx);
+        start_cancels(cx);
+    });
+    let (view, cx) = cx.add_window_view(MainWindow::new);
+    view.update(cx, |this, cx| {
+        this.toggle(&two.id, cx);
+        this.toggle(&three.id, cx);
+    });
+    cx.run_until_parked();
+    let settled = Duration::from_secs(1);
+    cx.executor().advance_clock(settled);
+
+    let was_canceled = |cx: &mut VisualTestContext, job: &JobView| {
+        cx.update(|_, cx| Cancels::global(cx).read(cx).state(job).is_some())
+    };
+    let first = cx.debug_bounds("cancel-job-2").unwrap().center();
+    cx.simulate_click(first, Modifiers::default());
+    assert!(was_canceled(cx, &two));
+
+    // The first job ends at once, so the second one moves up.
+    snapshot.waiting.remove(0);
+    cx.update(|_, cx| {
+        Live::global(cx).update(cx, |live, cx| {
+            live.snapshot = Some(snapshot);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let second = cx.debug_bounds("cancel-job-3").unwrap();
+    assert!(second.contains(&first), "it is under the mouse now");
+    for _ in 0..2 {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.simulate_click(first, Modifiers::default());
+        assert!(!was_canceled(cx, &three));
+    }
+
+    cx.executor().advance_clock(settled);
+    let mut click = |click_count| {
+        cx.simulate_event(MouseDownEvent {
+            position: first,
+            click_count,
+            ..Default::default()
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: first,
+            click_count,
+            ..Default::default()
+        });
+        was_canceled(cx, &three)
+    };
+    assert!(!click(2), "the end of a slow double click");
+    assert!(click(1));
 }
 
 #[test]

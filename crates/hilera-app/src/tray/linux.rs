@@ -19,6 +19,7 @@ pub struct Icon(Sender<Vec<String>>);
 impl Icon {
     pub fn new(lines: &[String], events: Events) -> Self {
         let (sender, received) = mpsc::channel::<Vec<String>>();
+        let lost = events.clone();
         let item = Item {
             lines: lines.to_vec(),
             events,
@@ -32,6 +33,10 @@ impl Icon {
             };
             // From now on, `watcher_online` and `watcher_offline` tell about changes.
             icon.update(|item| item.send(Event::Visible(item.has_panel.get())));
+            thread::spawn(move || {
+                until_bus_ends();
+                let _ = lost.unbounded_send(Event::Visible(false));
+            });
             for lines in received {
                 icon.update(|item| item.lines = lines);
             }
@@ -48,6 +53,14 @@ impl Icon {
     pub fn show(&mut self, lines: &[String]) {
         // Without D-Bus, the thread is gone.
         let _ = self.0.send(lines.to_vec());
+    }
+}
+
+/// Waits until D-Bus ends. `ksni` does not tell about that. This has its own connection, because
+/// `ksni` keeps its connection private. If it cannot connect, D-Bus is already gone.
+fn until_bus_ends() {
+    if let Ok(connection) = zbus::blocking::Connection::session() {
+        connection.closed();
     }
 }
 

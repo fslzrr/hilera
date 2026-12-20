@@ -18,6 +18,7 @@ tray-icon.workspace = true
 # "tray-icon" also works on Linux, but it does not tell if the desktop shows the icon.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
