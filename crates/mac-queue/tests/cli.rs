@@ -273,15 +273,30 @@ fn a_stop_tells_once_that_it_cannot_search_for_child_processes() {
     let ps = queue.path("ps");
     let script = "trap '/bin/sleep 1; exit 3' TERM; echo $$ > child; \
                   while :; do /bin/sleep 0.1; done";
-    for reason in ["No such file or directory", "exit status: 1"] {
+    for (reason, fake) in [
+        ("No such file or directory", None),
+        ("exit status: 1", Some("exit 1")),
+        // The end by force must also reach a child process of "ps".
+        (
+            "no answer after 5 s",
+            Some("/bin/sleep 60 & echo $! > hung; wait"),
+        ),
+    ] {
+        if let Some(fake) = fake {
+            fs::write(&ps, format!("#!/bin/sh\n{fake}\n")).unwrap();
+            fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = fs::remove_file(queue.path("child"));
         let job = queue
             .command(&["a job", "/bin/sh", "-c", script])
             .env("PATH", queue.0.path())
             .spawn()
             .unwrap();
         queue.pid("child");
+        let began = Instant::now();
         send(&job, Signal::TERM);
         let out = job.wait_with_output().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(40), "{reason}");
         assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
         let message = format!("mac-queue: cannot run ps: {reason}. Child processes");
         assert_eq!(
@@ -290,11 +305,8 @@ fn a_stop_tells_once_that_it_cannot_search_for_child_processes() {
             "{}",
             stderr(&out)
         );
-        // In the second round, "ps" starts but fails.
-        fs::remove_file(queue.path("child")).unwrap();
-        fs::write(&ps, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    until_gone(queue.pid("hung"));
 }
 
 #[test]

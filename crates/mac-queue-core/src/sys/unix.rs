@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
-    io,
+    io::{self, Read},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -11,8 +11,9 @@ use std::{
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
+    time::Duration,
 };
 
 use crate::{reason, say};
@@ -29,6 +30,9 @@ use signal_hook::{
     flag,
     iterator::Signals,
 };
+
+/// How long a search for child processes waits for "ps".
+const PS_LIMIT: Duration = Duration::from_secs(5);
 
 /// Calls `action` for each stop signal, on its own thread. From this call on, a stop signal does
 /// not end this process.
@@ -111,16 +115,35 @@ impl Group {
 
 /// The numbers of each process, its parent and its group, one process per line.
 fn process_table() -> io::Result<String> {
-    let out = Command::new("ps")
+    let mut ps = Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         // A second Control-C must not end the search.
         .process_group(0)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(out.status.to_string()));
+        .spawn()?;
+    let group = Pid::from_child(&ps);
+    let mut stdout = ps.stdout.take().expect("stdout is a pipe");
+    let (sender, result) = mpsc::channel();
+    thread::spawn(move || {
+        let mut table = Vec::new();
+        let read = stdout.read_to_end(&mut table);
+        let _ = sender.send(read.map(|_| table));
+    });
+    // The stop of the job waits for this search, so a "ps" that hangs must not block it.
+    let Ok(table) = result.recv_timeout(PS_LIMIT) else {
+        let _ = kill_process_group(group, Signal::KILL);
+        thread::spawn(move || ps.wait());
+        let text = format!("no answer after {} s", PS_LIMIT.as_secs());
+        return Err(io::Error::new(io::ErrorKind::TimedOut, text));
+    };
+    // The output is complete, so "ps" is at its end.
+    let status = ps.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(status.to_string()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&table?).into_owned())
 }
 
 /// The process groups of all child processes of the groups in `known`, also of the children of their
