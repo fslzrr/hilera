@@ -25,8 +25,9 @@ const REMIND: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(60);
 /// After a stop, how often the queue looks for new processes of the job.
 const WATCH: Duration = Duration::from_millis(200);
-/// How long a command can run after all its process groups are gone, before the user gets a message.
-/// In the normal case, its end arrives almost at once.
+/// How long a command can run after this process can no longer signal any of its process groups,
+/// before the user gets a message. The groups are gone, or they belong to another user. In the
+/// normal case, the end of the command arrives almost at once.
 const LOST: Duration = Duration::from_secs(5);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;

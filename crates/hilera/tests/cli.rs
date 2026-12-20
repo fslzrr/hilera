@@ -122,17 +122,19 @@ fn code(mut child: Child) -> Option<i32> {
 
 /// Waits for the end of a job that got a stop signal. If the stop had no effect, the message shows
 /// how far it came: to the queue ("stopped" is 1), or also to the job.
+///
+/// A child process of the job keeps the output open, so this also waits for its end. The limit is
+/// shorter than the "sleep 60" of the tests. It finds a child process that the stop did not end.
 fn assert_stopped(queue: &Queue, job: Child) {
     let began = Instant::now();
     let out = job.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(143),
-        "the job ended {:?} after the stop\n{}{:#?}",
-        began.elapsed(),
-        stderr(&out),
-        queue.events()
-    );
+    let time = began.elapsed();
+    let details = || {
+        let events = queue.events();
+        format!("ended {time:?} after the stop\n{}{events:#?}", stderr(&out))
+    };
+    assert_eq!(out.status.code(), Some(143), "{}", details());
+    assert!(time < Duration::from_secs(30), "{}", details());
 }
 
 fn stderr(out: &Output) -> String {
