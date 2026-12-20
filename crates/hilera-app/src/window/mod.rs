@@ -14,8 +14,8 @@ mod theme;
 use std::{collections::HashSet, rc::Rc, time::Duration};
 
 use gpui::{
-    Context, Div, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState, Pixels, Render,
-    SharedString, Window, div, prelude::*, px,
+    Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState,
+    Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hilera_core::{
     dashboard::{JobView, Outside, Snapshot, duration},
@@ -27,6 +27,8 @@ use crate::{CloseWindow, live::Live};
 use theme::{Theme, icon};
 
 pub struct MainWindow {
+    /// The focus of the window itself. Without a focus, GPUI sends no keys to the window.
+    focus: FocusHandle,
     /// The jobs whose details are visible.
     open: Rc<HashSet<String>>,
     /// The place of the mouse over the load chart, from the left side of the window.
@@ -57,7 +59,10 @@ impl MainWindow {
             }
         })
         .detach();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut this = Self {
+            focus,
             open: Rc::default(),
             hover: None,
             history: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -120,6 +125,7 @@ impl Render for MainWindow {
 
         let content = div()
             .id("main")
+            .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "tab" {
@@ -145,8 +151,12 @@ impl Render for MainWindow {
         let Some(snapshot) = snapshot else {
             return content.child(div().text_color(theme.soft).child("Loading…"));
         };
+        let log_error = snapshot.log_error.as_ref();
         content
             .child(summary(&snapshot, now, theme))
+            .children(
+                log_error.map(|error| warning(format!("Cannot read the log: {error}"), theme)),
+            )
             .children(snapshot.outside.iter().map(|build| outside(build, theme)))
             .child(
                 div()
@@ -279,7 +289,8 @@ fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(64.))
+                                .w(px(80.))
+                                .whitespace_nowrap()
                                 .text_color(theme.soft)
                                 .child(name),
                         )

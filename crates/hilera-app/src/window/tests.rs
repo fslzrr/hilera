@@ -86,6 +86,7 @@ fn sample() -> Snapshot {
     Snapshot {
         active: Some(Active {
             job: active,
+            has_queue: true,
             usage: Some(Usage {
                 cpu: 431.0,
                 memory: 2_300_000_000,
@@ -111,6 +112,7 @@ fn sample() -> Snapshot {
             .map(load)
             .collect(),
         cores: 10,
+        log_error: Some("Permission denied".into()),
     }
 }
 
@@ -158,6 +160,35 @@ fn the_window_draws_all_facts_and_the_details() {
 #[test]
 fn the_window_draws_an_empty_queue() {
     open(Snapshot::default());
+}
+
+#[test]
+fn keys_work_in_a_new_window() {
+    let (mut cx, window) = open(sample());
+    cx.update(crate::set_commands);
+    let window = gpui::AnyWindowHandle::from(window);
+    let mut press = |key: &'static str| {
+        let key = gpui::Keystroke::parse(key).unwrap();
+        cx.update(|cx| {
+            window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_keystroke(key, cx);
+                window.focused(cx)
+            })
+        })
+    };
+    let first = press("tab").unwrap();
+    let second = press("tab").unwrap();
+    assert!(first.is_some() && second.is_some());
+    assert_ne!(first, second, "the tab key goes to the next job");
+    let close = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+    let _ = press(close);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.windows().is_empty()));
 }
 
 #[test]
