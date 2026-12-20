@@ -365,30 +365,32 @@ mod tests {
 
     #[test]
     fn a_stop_reaches_a_command_that_was_of_another_user_for_a_moment() {
-        use std::sync::OnceLock;
-        static UNTIL: OnceLock<Instant> = OnceLock::new();
-        // As on Linux for a command that runs as root for a moment.
-        fn root_for_a_moment(
-            group: rustix::process::Pid,
-            signal: Option<rustix::process::Signal>,
-        ) -> Result<(), rustix::io::Errno> {
-            if Instant::now() < *UNTIL.get().unwrap() {
-                return Err(rustix::io::Errno::PERM);
+        use rustix::{io::Errno, process::Pid};
+        use std::cell::Cell;
+        thread_local! {
+            static MISSED: Cell<bool> = const { Cell::new(false) };
+        }
+        // As on Linux for a command that runs as root until it missed the stop. The test needs no
+        // timing, because `until_ended` sends each signal on this thread.
+        fn root_for_a_moment(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            if MISSED.get() {
+                return sys::signal_group(group, signal);
             }
-            sys::signal_group(group, signal)
+            MISSED.set(signal == Some(rustix::process::Signal::TERM));
+            Err(Errno::PERM)
         }
         let _guard = crate::test_guard::starts_processes();
+        MISSED.set(false);
         let lock = File::open("/dev/null").unwrap();
         let (mut child, mut group) = sys::start(Command::new("sleep").arg("10"), &lock).unwrap();
-        UNTIL.set(Instant::now() + Duration::from_secs(1)).unwrap();
         group.with_system(root_for_a_moment);
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Stop).unwrap();
         thread::spawn(move || sender.send(Signal::Ended(child.wait())));
-        let began = Instant::now();
         let (status, stopped) = until_ended(&mut group, Duration::from_secs(2), &signals).unwrap();
+        // Without the fix, the end by force goes to no process, and "sleep" ends with 0.
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
-        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(MISSED.get(), "the system refused the TERM");
     }
 
     #[test]

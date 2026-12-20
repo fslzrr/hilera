@@ -5,7 +5,7 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(all(test, unix))]
-pub(crate) use unix::signal_group;
+pub(crate) use unix::{Answer, signal_group};
 #[cfg(unix)]
 pub use unix::{
     FileId, Group, OpenFiles, Process, can_run, exit_code, file_id, is_own, is_ready, load,

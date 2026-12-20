@@ -153,9 +153,12 @@ pub struct Group {
     system: SignalGroup,
 }
 
-type SignalGroup = fn(Pid, Option<Signal>) -> Result<(), Errno>;
+/// The answer of the system to a signal.
+pub(crate) type Answer = Result<(), Errno>;
 
-pub(crate) fn signal_group(group: Pid, signal: Option<Signal>) -> Result<(), Errno> {
+type SignalGroup = fn(Pid, Option<Signal>) -> Answer;
+
+pub(crate) fn signal_group(group: Pid, signal: Option<Signal>) -> Answer {
     match signal {
         Some(signal) => kill_process_group(group, signal),
         None => test_kill_process_group(group),
@@ -214,7 +217,8 @@ impl Group {
     ///
     /// Until the command ends, this keeps its own group after `EPERM`. The group then belongs to
     /// another user, for example because the command became root. Signals can reach it again
-    /// later. The system does not give its number to another group as long as the command runs.
+    /// later. The system does not give its number to another group before the command is reaped,
+    /// and `command_ended` comes a moment after that.
     pub fn is_alive(&mut self) -> bool {
         let (command, ended, system) = (self.command, self.ended, self.system);
         let mut lost = self.lost;
@@ -626,7 +630,7 @@ mod tests {
     }
 
     /// The answer of the system for the groups of a user who became root.
-    fn another_user(_: Pid, _: Option<Signal>) -> Result<(), Errno> {
+    fn another_user(_: Pid, _: Option<Signal>) -> Answer {
         Err(Errno::PERM)
     }
 
