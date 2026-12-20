@@ -15,6 +15,7 @@ use std::{
     thread,
 };
 
+use crate::{reason, say};
 use rustix::{
     fs::{Access, access},
     io::{Errno, FdFlags, fcntl_setfd},
@@ -40,7 +41,11 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
 /// The process groups of a job. Groups that are gone can be missing. The first one is the group of
 /// the command, until it is gone.
 #[derive(Debug)]
-pub struct Group(Vec<Pid>);
+pub struct Group {
+    ids: Vec<Pid>,
+    /// The user knows that the search for child processes failed.
+    told: bool,
+}
 
 impl Group {
     /// Adds the child processes that moved to a process group of their own. It finds a process only
@@ -49,25 +54,30 @@ impl Group {
         if !self.is_alive() {
             return;
         }
-        // If "ps" is missing or fails, the stop still reaches the group of the command.
-        let Ok(out) = Command::new("ps")
-            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
-            .stderr(Stdio::null())
-            .output()
-        else {
-            return;
+        let table = match process_table() {
+            Ok(table) => table,
+            Err(error) => {
+                // The stop still reaches the groups that are known.
+                if !self.told {
+                    say!(
+                        "cannot run ps: {}. Child processes in other process groups can continue to run",
+                        reason(&error)
+                    );
+                    self.told = true;
+                }
+                return;
+            }
         };
-        let table = String::from_utf8_lossy(&out.stdout);
-        let known: Vec<_> = self.0.iter().map(|group| group.as_raw_pid()).collect();
+        let known: Vec<_> = self.ids.iter().map(|group| group.as_raw_pid()).collect();
         let own = getpgrp().as_raw_pid();
         for group in groups_below(&table, &known) {
             // A stop must never reach the group of this process.
             if group > 1
                 && group != own
                 && let Some(group) = Pid::from_raw(group)
-                && !self.0.contains(&group)
+                && !self.ids.contains(&group)
             {
-                self.0.push(group);
+                self.ids.push(group);
             }
         }
     }
@@ -87,16 +97,30 @@ impl Group {
     /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
     /// system can give their numbers to other processes.
     pub fn is_alive(&mut self) -> bool {
-        self.0
+        self.ids
             .retain(|group| test_kill_process_group(*group).is_ok());
-        !self.0.is_empty()
+        !self.ids.is_empty()
     }
 
     fn send(&self, signal: Signal) {
-        for group in &self.0 {
+        for group in &self.ids {
             let _ = kill_process_group(*group, signal);
         }
     }
+}
+
+/// The numbers of each process, its parent and its group, one process per line.
+fn process_table() -> io::Result<String> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .stderr(Stdio::null())
+        // A second Control-C must not end the search.
+        .process_group(0)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(out.status.to_string()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The process groups of all child processes of the groups in `known`, also of the children of their
@@ -142,7 +166,10 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     // "posix_spawnp". On Linux, only "execvp" runs a script without a "#!" line in the shell.
     unsafe { command.pre_exec(|| Ok(())) };
     let child = command.spawn()?;
-    let group = Group(vec![Pid::from_child(&child)]);
+    let group = Group {
+        ids: vec![Pid::from_child(&child)],
+        told: false,
+    };
     Ok((child, group))
 }
 

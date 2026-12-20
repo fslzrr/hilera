@@ -104,7 +104,8 @@ impl Job {
         // that process too. Only after "kill -9" of this process does the command keep the lock.
         lock.unlock()?;
         drop(active);
-        // The next job and "cancel" do not wait for this. A problem with the log must never stop a job.
+        // The next job and "cancel" do not wait for this. A problem with the log must never stop a
+        // job.
         let _ = events::move_old(&queue.paths.log, events::now());
         Ok(code)
     }
@@ -294,6 +295,7 @@ mod tests {
 
     #[test]
     fn a_command_that_ignores_the_stop_ends_by_force() {
+        let _guard = crate::test_guard::starts_processes();
         let (mut child, mut group) = start_stubborn();
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Stop).unwrap();
@@ -305,6 +307,7 @@ mod tests {
 
     #[test]
     fn a_process_group_that_starts_after_the_stop_ends_by_force() {
+        let _guard = crate::test_guard::starts_processes();
         let step = "setpgrp; $| = 1; print \"$$\\n\"; sleep 30";
         for script in [
             // The command itself handles the stop.
@@ -338,6 +341,7 @@ mod tests {
 
     #[test]
     fn finish_ends_a_group_that_ignores_the_stop() {
+        let _guard = crate::test_guard::starts_processes();
         let (mut child, mut group) = start_stubborn();
         group.stop();
         let (_sender, signals) = mpsc::channel();

@@ -136,6 +136,7 @@ mod tests {
 
     #[test]
     fn an_old_entry_does_not_stop_another_process() {
+        let _guard = crate::test_guard::starts_processes();
         let dir = tempfile::tempdir().unwrap();
         let queue = queue(&dir);
         let mut other = start_sleep();
@@ -159,6 +160,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_a_job_that_started_after_the_caller_got_the_entry() {
+        let _guard = crate::test_guard::starts_processes();
         let dir = tempfile::tempdir().unwrap();
         let queue = queue(&dir);
         let mut job = start_sleep();

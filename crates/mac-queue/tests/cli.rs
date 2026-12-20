@@ -268,6 +268,36 @@ fn cancel_stops_a_child_process_with_its_own_group() {
 }
 
 #[test]
+fn a_stop_tells_once_that_it_cannot_search_for_child_processes() {
+    let queue = Queue::new();
+    let ps = queue.path("ps");
+    let script = "trap '/bin/sleep 1; exit 3' TERM; echo $$ > child; \
+                  while :; do /bin/sleep 0.1; done";
+    for reason in ["No such file or directory", "exit status: 1"] {
+        let job = queue
+            .command(&["a job", "/bin/sh", "-c", script])
+            .env("PATH", queue.0.path())
+            .spawn()
+            .unwrap();
+        queue.pid("child");
+        send(&job, Signal::TERM);
+        let out = job.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        let message = format!("mac-queue: cannot run ps: {reason}. Child processes");
+        assert_eq!(
+            stderr(&out).matches(&message).count(),
+            1,
+            "{}",
+            stderr(&out)
+        );
+        // In the second round, "ps" starts but fails.
+        fs::remove_file(queue.path("child")).unwrap();
+        fs::write(&ps, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
 fn cancel_stops_suspended_processes() {
     let queue = Queue::new();
     let began = Instant::now();
