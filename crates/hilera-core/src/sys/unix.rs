@@ -31,8 +31,8 @@ use signal_hook::{
     iterator::Signals,
 };
 
-/// How long a search for child processes waits for "ps".
-const PS_LIMIT: Duration = Duration::from_secs(5);
+/// How long `output` waits for a command.
+const OUTPUT_LIMIT: Duration = Duration::from_secs(5);
 
 /// Calls `action` for each stop signal, on its own thread. From this call on, a stop signal does
 /// not end this process.
@@ -115,35 +115,143 @@ impl Group {
 
 /// The numbers of each process, its parent and its group, one process per line.
 fn process_table() -> io::Result<String> {
-    let mut ps = Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        // A second Control-C must not end the search.
-        .process_group(0)
-        .spawn()?;
-    let group = Pid::from_child(&ps);
-    let mut stdout = ps.stdout.take().expect("stdout is a pipe");
-    let (sender, result) = mpsc::channel();
-    thread::spawn(move || {
-        let mut table = Vec::new();
-        let read = stdout.read_to_end(&mut table);
-        let _ = sender.send(read.map(|_| table));
-    });
-    // The stop of the job waits for this search, so a "ps" that hangs must not block it.
-    let Ok(table) = result.recv_timeout(PS_LIMIT) else {
-        let _ = kill_process_group(group, Signal::KILL);
-        thread::spawn(move || ps.wait());
-        let text = format!("no answer after {} s", PS_LIMIT.as_secs());
-        return Err(io::Error::new(io::ErrorKind::TimedOut, text));
-    };
-    // The output is complete, so "ps" is at its end.
-    let status = ps.wait()?;
+    ps(&["pid=", "ppid=", "pgid="])
+}
+
+/// Runs "ps" for all processes, with one line per process and these columns.
+fn ps(columns: &[&str]) -> io::Result<String> {
+    let mut command = Command::new("ps");
+    command.arg("-A");
+    for column in columns {
+        command.args(["-o", column]);
+    }
+    let (status, table) = output(&mut command)?;
     if !status.success() {
         return Err(io::Error::other(status.to_string()));
     }
-    Ok(String::from_utf8_lossy(&table?).into_owned())
+    Ok(table)
+}
+
+/// Runs a short command and returns its output. After 5 seconds, it ends the command by force.
+pub fn output(command: &mut Command) -> io::Result<(ExitStatus, String)> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // A second Control-C must not end the search for child processes.
+        .process_group(0)
+        .spawn()?;
+    let group = Pid::from_child(&child);
+    let mut stdout = child.stdout.take().expect("stdout is a pipe");
+    let (sender, result) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.read_to_end(&mut bytes);
+        let _ = sender.send(read.map(|_| bytes));
+    });
+    // The stop of a job waits for "ps", so a command that hangs must not block it.
+    let Ok(bytes) = result.recv_timeout(OUTPUT_LIMIT) else {
+        let _ = kill_process_group(group, Signal::KILL);
+        thread::spawn(move || child.wait());
+        let text = format!("no answer after {} s", OUTPUT_LIMIT.as_secs());
+        return Err(io::Error::new(io::ErrorKind::TimedOut, text));
+    };
+    // The output is complete, so the command is at its end.
+    let status = child.wait()?;
+    Ok((status, String::from_utf8_lossy(&bytes?).into_owned()))
+}
+
+/// A process of any user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Process {
+    pub pid: i32,
+    pub parent: i32,
+    /// 100 is one core. On Linux, this is the mean value since the start of the process.
+    pub cpu: f64,
+    /// In bytes.
+    pub memory: u64,
+    pub command: String,
+}
+
+/// All processes that run now.
+pub fn processes() -> io::Result<Vec<Process>> {
+    let table = ps(&["pid=", "ppid=", "pcpu=", "rss=", "args="])?;
+    Ok(table.lines().filter_map(parse_process).collect())
+}
+
+fn parse_process(line: &str) -> Option<Process> {
+    let mut rest = line;
+    let mut word = || {
+        let (word, after) = rest.trim_start().split_once(' ')?;
+        rest = after;
+        Some(word)
+    };
+    Some(Process {
+        pid: word()?.parse().ok()?,
+        parent: word()?.parse().ok()?,
+        // Some languages use a decimal comma.
+        cpu: word()?.replace(',', ".").parse().ok()?,
+        memory: word()?.parse::<u64>().ok()? * 1024,
+        command: rest.trim_start().to_string(),
+    })
+}
+
+/// Places that a process uses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenFiles {
+    /// The current folder, or an empty text.
+    pub folder: String,
+    /// The files of its normal output and its error output.
+    pub outputs: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_files(pid: i32) -> OpenFiles {
+    let link = |name: &str| {
+        let path = fs::read_link(format!("/proc/{pid}/{name}")).ok()?;
+        Some(path.to_string_lossy().into_owned())
+    };
+    OpenFiles {
+        folder: link("cwd").unwrap_or_default(),
+        outputs: ["fd/1", "fd/2"].into_iter().filter_map(link).collect(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_files(pid: i32) -> OpenFiles {
+    let pid = pid.to_string();
+    let mut command = Command::new("lsof");
+    command.args(["-a", "-p", &pid, "-d", "cwd,1,2", "-Ffn"]);
+    // "lsof" can fail and still give a part of the answer.
+    let text = output(&mut command).map_or_else(|_| String::new(), |(_, text)| text);
+    parse_lsof(&text)
+}
+
+/// Each file has a line "f" with its number, and then a line "n" with its name.
+#[cfg(any(test, not(target_os = "linux")))]
+fn parse_lsof(text: &str) -> OpenFiles {
+    let mut files = OpenFiles::default();
+    let mut is_folder = false;
+    for line in text.lines() {
+        if let Some(file) = line.strip_prefix('f') {
+            is_folder = file == "cwd";
+        } else if let Some(name) = line.strip_prefix('n') {
+            if is_folder {
+                files.folder = name.to_string();
+            } else {
+                files.outputs.push(name.to_string());
+            }
+        }
+    }
+    files
+}
+
+/// The load of the computer: the mean number of tasks that run or wait, over about one minute.
+pub fn load() -> Option<f64> {
+    let mut loads = [0.0];
+    // SAFETY: the function writes one number at most, and the array has the place for it.
+    let count = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
+    (count == 1).then_some(loads[0])
 }
 
 /// The process groups of all child processes of the groups in `known`, also of the children of their
@@ -289,6 +397,47 @@ mod tests {
         assert!(is_own(&file.as_file().metadata().unwrap()));
         // The main folder belongs to root.
         assert_eq!(is_own(&metadata("/").unwrap()), geteuid().is_root());
+    }
+
+    #[test]
+    fn processes_have_this_process() {
+        let _guard = crate::test_guard::starts_processes();
+        let own = std::process::id() as i32;
+        let all = processes().unwrap();
+        let own = all.iter().find(|process| process.pid == own).unwrap();
+        assert!(own.memory > 100_000, "{own:?}");
+        assert!(own.command.contains("hilera_core"), "{own:?}");
+        assert!(all.iter().any(|process| process.pid == own.parent));
+    }
+
+    #[test]
+    fn a_line_of_ps() {
+        let process = parse_process("  12     1  99,5   2048 /usr/bin/a  b c").unwrap();
+        assert_eq!((process.pid, process.parent), (12, 1));
+        assert_eq!((process.cpu, process.memory), (99.5, 2_097_152));
+        assert_eq!(process.command, "/usr/bin/a  b c");
+        assert_eq!(parse_process("no process"), None);
+    }
+
+    #[test]
+    fn open_files_of_this_process() {
+        let _guard = crate::test_guard::starts_processes();
+        let files = open_files(std::process::id() as i32);
+        let folder = env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(Path::new(&files.folder), folder);
+    }
+
+    #[test]
+    fn the_output_of_lsof() {
+        let files = parse_lsof("p7\nfcwd\nn/a b\nf1\nn/out\nf2\nn/err\n");
+        assert_eq!(files.folder, "/a b");
+        assert_eq!(files.outputs, ["/out", "/err"]);
+        assert_eq!(parse_lsof(""), OpenFiles::default());
+    }
+
+    #[test]
+    fn the_load_is_known() {
+        assert!(load().unwrap() >= 0.0);
     }
 
     #[test]

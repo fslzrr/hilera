@@ -22,6 +22,16 @@ pub struct Queue {
     pub paths: Paths,
 }
 
+/// The content of the file `active`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActiveJob {
+    /// The number of the `hilera` process. That process can be gone after "kill -9".
+    pub pid: i32,
+    /// The start, in seconds since 1970.
+    pub since: f64,
+    pub name: String,
+}
+
 /// The ticket of this process. It disappears when this value is dropped.
 pub(crate) struct Ticket {
     pub id: String,
@@ -50,13 +60,21 @@ impl Queue {
 
     /// The active job with its time, for example "FER-1 check (3 min)".
     pub fn active(&self) -> Option<String> {
+        let ActiveJob { name, since, .. } = self.active_job()?;
+        Some(format!("{name} ({} min)", ((now() - since) / 60.0) as i64))
+    }
+
+    pub(crate) fn active_job(&self) -> Option<ActiveJob> {
         let text = self.read("active");
-        let mut parts = text.splitn(3, '\t').skip(1);
-        let since: f64 = parts.next()?.parse().ok()?;
-        let name = parts.next()?;
+        let mut parts = text.splitn(3, '\t');
+        let active = ActiveJob {
+            pid: parts.next()?.parse().ok()?,
+            since: parts.next()?.parse().ok()?,
+            name: parts.next()?.to_string(),
+        };
         // After "kill -9" of the queue, the file stays. Its command then still holds the lock.
         let lock = File::open(self.paths.dir.join("lock")).ok()?;
-        is_locked(&lock).then(|| format!("{name} ({} min)", ((now() - since) / 60.0) as i64))
+        is_locked(&lock).then_some(active)
     }
 
     /// The tickets in order. This deletes the tickets of jobs that are gone.
@@ -130,7 +148,8 @@ impl Queue {
         let _ = fs::remove_file(self.paths.dir.join("active"));
     }
 
-    fn read(&self, file: &str) -> String {
+    /// The text of a file in the folder, without the line end. For a ticket, this is the job name.
+    pub(crate) fn read(&self, file: &str) -> String {
         let bytes = fs::read(self.paths.dir.join(file)).unwrap_or_default();
         String::from_utf8_lossy(&bytes)
             .trim_end_matches('\n')
@@ -161,6 +180,12 @@ fn sort(tickets: &mut [String], now: f64) {
 pub(crate) fn ticket_pid(id: &str) -> Option<i32> {
     let rest = id.strip_prefix("0-").or_else(|| id.strip_prefix("1-"))?;
     rest.rsplit_once('-')?.1.parse().ok()
+}
+
+/// The class and the time in the name of a ticket: true for a low job, and seconds since 1970.
+pub(crate) fn ticket_start(id: &str) -> Option<(bool, f64)> {
+    let mut parts = id.splitn(3, '-');
+    Some((parts.next()? == "1", parts.next()?.parse().ok()?))
 }
 
 /// Tells if another open file holds the lock. The test uses a shared lock, so that two tests at the
