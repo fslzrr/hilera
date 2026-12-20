@@ -1,6 +1,6 @@
 //! A job as the dashboard shows it.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use regex_lite::Regex;
 
@@ -20,6 +20,11 @@ pub struct JobView {
     pub folder: String,
     /// The command with its arguments. The home folder is "~".
     pub command: String,
+    /// The folder with its full path, for the clipboard.
+    pub full_folder: String,
+    /// The command with the full paths, for the clipboard. Its arguments have quotes where a shell
+    /// needs them.
+    pub shell_command: String,
     /// The Git branch of the folder. The dashboard looks for it only for active and waiting jobs.
     pub branch: Option<String>,
     pub thread: Option<Thread>,
@@ -216,6 +221,54 @@ impl JobView {
     }
 }
 
+/// Words that bash or zsh do not read as a program at the start of a command. With quotes, they do.
+const KEYWORDS: [&str; 21] = [
+    "case",
+    "coproc",
+    "do",
+    "done",
+    "elif",
+    "else",
+    "end",
+    "esac",
+    "fi",
+    "for",
+    "foreach",
+    "function",
+    "if",
+    "in",
+    "nocorrect",
+    "repeat",
+    "select",
+    "then",
+    "time",
+    "until",
+    "while",
+];
+
+/// Joins the arguments, so that a shell reads the same arguments again.
+pub(super) fn shell_command(arguments: &[String]) -> String {
+    let mut words: Vec<_> = arguments.iter().map(|word| quoted(word)).collect();
+    if let Some(program) = words.first_mut()
+        && KEYWORDS.contains(&&**program)
+    {
+        *program = format!("'{program}'").into();
+    }
+    words.join(" ")
+}
+
+fn quoted(word: &str) -> Cow<'_, str> {
+    // "=" can start an expansion in zsh, or an assignment, but not in an option.
+    let is_option = word.starts_with('-');
+    let is_plain =
+        |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c) || (c == '=' && is_option);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''")).into()
+    }
+}
+
 pub(super) fn thread_text(thread: Option<&Thread>) -> String {
     thread.map_or("Thread not known".into(), |thread| {
         format!("{} ({})", thread.title, thread.app)
@@ -235,12 +288,59 @@ pub(crate) mod tests {
             job_type: JobType::of(name, ""),
             folder: String::new(),
             command: String::new(),
+            full_folder: String::new(),
+            shell_command: String::new(),
             branch: None,
             thread: None,
             queued: 0.0,
             started: None,
             ended: None,
             expected: None,
+        }
+    }
+
+    #[test]
+    fn a_shell_reads_the_same_arguments_again() {
+        let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let plain = words(&["sh", "/Users/a/run.sh", "--only=a,b"]);
+        assert_eq!(shell_command(&plain), "sh /Users/a/run.sh --only=a,b");
+        let script = words(&["sh", "-c", "echo a; b"]);
+        assert_eq!(shell_command(&script), "sh -c 'echo a; b'");
+        // The program, and not the keyword of the shell.
+        let time = words(&["time", "-l", "time"]);
+        assert_eq!(shell_command(&time), "'time' -l time");
+        // zsh would replace this with the path of "ls".
+        assert_eq!(shell_command(&words(&["echo", "=ls"])), "echo '=ls'");
+
+        let hard = words(&[
+            "", "it's", "a  b", "$HOME", "~", "a\nb", "A=b", "é", r"\", "*",
+        ]);
+        let program = words(&["printf", "%s\\0"]);
+        let command = shell_command(&[program, hard.clone()].concat());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        let read: Vec<_> = output.split_terminator('\0').collect();
+        assert_eq!(read, hard, "{command}");
+    }
+
+    #[test]
+    fn a_shell_reads_a_keyword_as_a_program() {
+        let keywords = [
+            "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until",
+            "while", "{", "}", "!",
+        ];
+        for keyword in keywords {
+            let command = shell_command(&[keyword.to_string()]);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env("PATH", "/does/not/exist")
+                .output()
+                .unwrap();
+            // The shell looked for a program. A keyword gives a syntax error.
+            assert_eq!(output.status.code(), Some(127), "{command}: {output:?}");
         }
     }
 

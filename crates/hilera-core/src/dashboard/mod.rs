@@ -293,6 +293,8 @@ impl Dashboard {
             job_type: JobType::of(name, ""),
             folder: self.lookup.short(&folder),
             command: String::new(),
+            full_folder: folder,
+            shell_command: String::new(),
             branch: None,
             thread: self.lookup.thread("", &session, LIVE),
             queued,
@@ -435,6 +437,8 @@ fn view(job: &LoggedJob, lookup: &mut Lookup, title_age: Duration) -> JobView {
         job_type: JobType::of(&job.name, &command),
         folder: lookup.short(&job.folder),
         command: lookup.short(&command),
+        full_folder: job.folder.clone(),
+        shell_command: job::shell_command(&job.command),
         branch: None,
         thread: lookup.thread(&job.thread, &job.session, title_age),
         queued: job.queued,
@@ -601,6 +605,9 @@ mod tests {
         assert_eq!(job.id, "now");
         assert_eq!(job.folder, "~/work");
         assert_eq!(job.command, "sh ~/work/run.sh");
+        // The clipboard gets the full paths.
+        assert!(job.full_folder.starts_with('/') && job.full_folder.ends_with("/work"));
+        assert_eq!(job.shell_command, format!("sh {}/run.sh", job.full_folder));
         assert_eq!(job.expected, Some(50.0));
         let free = snapshot.schedule(start + 30.0).free.unwrap();
         assert!((free - 20.0).abs() < 0.1, "{free}");
