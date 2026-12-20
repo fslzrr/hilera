@@ -11,11 +11,11 @@ mod queue;
 mod tests;
 mod theme;
 
-use std::{collections::HashSet, rc::Rc, time::Duration};
+use std::{collections::HashSet, process::Command, rc::Rc, time::Duration};
 
 use gpui::{
-    Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState,
-    Pixels, Render, SharedString, Window, div, prelude::*, px,
+    App, Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment,
+    ListState, Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hilera_core::{
     dashboard::{JobView, Outside, Snapshot, duration},
@@ -29,6 +29,8 @@ use theme::{Theme, icon};
 pub struct MainWindow {
     /// The focus of the window itself. Without a focus, GPUI sends no keys to the window.
     focus: FocusHandle,
+    /// `None` is the system font of GPUI.
+    font: Option<SharedString>,
     /// The jobs whose details are visible.
     open: Rc<HashSet<String>>,
     /// The place of the mouse over the load chart, from the left side of the window.
@@ -63,6 +65,7 @@ impl MainWindow {
         focus.focus(window, cx);
         let mut this = Self {
             focus,
+            font: desktop_font(cx),
             open: Rc::default(),
             hover: None,
             history: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -143,6 +146,7 @@ impl Render for MainWindow {
             .p_4()
             .bg(theme.background)
             .text_color(theme.ink)
+            .when_some(self.font.clone(), |this, font| this.font_family(font))
             .text_size(px(14.))
             .line_height(px(19.))
             // All digits get the same width, so a clock does not move.
@@ -180,6 +184,19 @@ impl Render for MainWindow {
             )
             .child(self.history_card(&snapshot, theme, cx))
     }
+}
+
+/// The font of the desktop on Linux. GPUI uses "IBM Plex Sans" there. Without that font, it takes
+/// another one and then shows no bold text.
+fn desktop_font(cx: &App) -> Option<SharedString> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let mut command = Command::new("fc-match");
+    command.args(["-f", "%{family[0]}", "system-ui"]);
+    let font = String::from_utf8(command.output().ok()?.stdout).ok()?;
+    let is_known = cx.text_system().all_font_names().contains(&font);
+    is_known.then(|| font.into())
 }
 
 fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
