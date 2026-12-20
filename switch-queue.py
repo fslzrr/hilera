@@ -106,14 +106,23 @@ def take(file, how=fcntl.LOCK_EX):
 
 
 def say(text):
-    print(time.strftime("%T ") + text, flush=True)
+    """Nobody has to read the output. A closed output must not stop the switch in the middle."""
+    try:
+        print(time.strftime("%T ") + text, flush=True)
+    except OSError:
+        pass
 
 
 def hold_log(log):
-    """After a job, hilera can still move old events. This waits for the end of that move."""
+    """After a job, hilera can still move old events. This waits for the end of that move. It must not
+    wait forever, because no job can start during that time."""
+    end = time.monotonic() + 30
     while os.path.exists(log):
         file = open(log)
-        fcntl.flock(file, fcntl.LOCK_EX)
+        while not take(file):
+            if time.monotonic() > end:
+                raise TimeoutError("another process holds a lock on " + log)
+            time.sleep(0.1)
         if os.path.exists(log) and os.path.samestat(os.fstat(file.fileno()), os.stat(log)):
             return file
         file.close()
@@ -122,8 +131,11 @@ def hold_log(log):
 def move_logs(old, new):
     """Moves all log files. If a file exists in both places, nothing gets lost. A second call continues
     after an interruption."""
-    held = [hold_log(old.log), hold_log(new.log)]
+    held = [hold_log(old.log)]
     try:
+        # After an interruption, both names can belong to one file. A second lock on it never comes.
+        if not (held[0] and os.path.exists(new.log) and os.path.samefile(old.log, new.log)):
+            held.append(hold_log(new.log))
         for number, path in old.logs().items():
             move_log(path, number, old, new)
     finally:
@@ -148,17 +160,18 @@ def move_log(path, number, old, new):
         os.rename(path, new.log_path(".%d" % free))
     else:
         # Waiting jobs can write to the target, so this only adds lines.
-        append(path, target)
-        os.remove(path)
+        append_and_remove(path, target)
 
 
-def append(source, target):
-    with open(source, "rb") as file:
-        lines = file.read()
-    with open(target, "ab", buffering=0) as file:
-        while lines:
-            lines = lines[file.write(lines):]
-        os.fsync(file.fileno())
+def append_and_remove(source, target):
+    with open(source, "rb") as old, open(target, "ab") as new:
+        new.write(old.read())
+        new.flush()
+        os.fsync(new.fileno())
+        os.remove(source)
+        # A process that opened the file before can still write to it.
+        time.sleep(0.5)
+        new.write(old.read())
 
 
 def git(checkout, *args):
