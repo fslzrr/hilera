@@ -5,8 +5,10 @@ use std::{
     env,
     ffi::OsString,
     io::{self, Write},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
+#[cfg(feature = "app")]
+use std::{path, process::Command, time::Duration};
 
 use hilera_core::{Entry, Job, Paths, Queue, reason, say, sys};
 
@@ -15,8 +17,10 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let code = match args.as_slice() {
         [only] if only == "status" => status(&queue).map(|()| 0),
-        [only] if only == "dashboard" => dashboard(&queue),
-        [only] if only == "app" => Ok(app(queue.paths)),
+        [only] if only == "dashboard" => Ok(dashboard(&queue.paths)),
+        [only] if only == "app" => Ok(app(queue.paths, false)),
+        // Only `dashboard` uses this.
+        [first, second] if first == "app" && second == "--background" => Ok(app(queue.paths, true)),
         [first, rest @ ..] if first == "cancel" => match rest {
             [which] => cancel(&queue, &which.to_string_lossy()),
             // A job name without quotes must not start a job with the name "cancel".
@@ -99,10 +103,34 @@ fn cancel(queue: &Queue, which: &str) -> io::Result<u8> {
     }
 }
 
-/// Opens the window. This is the only command that starts GPUI.
+/// Opens the window in a process that continues to run, and returns when the window is open. If the
+/// app already runs, it shows its window.
 #[cfg(feature = "app")]
-fn app(paths: Paths) -> u8 {
-    match hilera_app::run(paths) {
+fn dashboard(paths: &Paths) -> u8 {
+    let start = || -> Result<(), String> {
+        let text = |error: io::Error| reason(&error);
+        let mut command = Command::new(env::current_exe().map_err(text)?);
+        command
+            .args(["app", "--background"])
+            .env("HILERA_DIR", path::absolute(&paths.dir).map_err(text)?)
+            .env("HILERA_LOG", path::absolute(&paths.log).map_err(text)?)
+            // The app must not keep the folder of the caller in use.
+            .current_dir("/");
+        // The computer can be very busy, because the queue runs heavy jobs.
+        sys::start_in_background(&mut command, Duration::from_secs(60))
+    };
+    exit_code(start())
+}
+
+/// Runs the app until the user quits it. This is the only command that starts GPUI.
+#[cfg(feature = "app")]
+fn app(paths: Paths, in_background: bool) -> u8 {
+    exit_code(hilera_app::run(paths, in_background))
+}
+
+#[cfg(feature = "app")]
+fn exit_code(result: Result<(), String>) -> u8 {
+    match result {
         Ok(()) => 0,
         Err(error) => {
             say!("{error}");
@@ -112,22 +140,17 @@ fn app(paths: Paths) -> u8 {
 }
 
 #[cfg(not(feature = "app"))]
-fn app(_: Paths) -> u8 {
-    say!("cannot open a window: this program was built without the app");
-    1
+fn dashboard(_: &Paths) -> u8 {
+    no_app()
 }
 
-/// Starts the Python server of the web page. Its file must be in the same folder as this binary.
-fn dashboard(queue: &Queue) -> io::Result<u8> {
-    let page = env::current_exe()?
-        .canonicalize()?
-        .with_file_name("hilera-dashboard.py");
-    let error = sys::replace(
-        Command::new("/usr/bin/python3")
-            .arg(&page)
-            .env("HILERA_DIR", &queue.paths.dir)
-            .env("HILERA_LOG", &queue.paths.log),
-    );
-    say!("cannot run {}: {}", page.display(), reason(&error));
-    Ok(127)
+#[cfg(not(feature = "app"))]
+fn app(_: Paths, _: bool) -> u8 {
+    no_app()
+}
+
+#[cfg(not(feature = "app"))]
+fn no_app() -> u8 {
+    say!("cannot open a window: this program was built without the app");
+    1
 }

@@ -1,25 +1,29 @@
-//! The app: a window that shows the queue. `hilera app` starts it. No other command of the binary
-//! uses this crate.
+//! The app: a window that shows the queue. `hilera app` starts it, and `hilera dashboard` starts
+//! `hilera app` in the background. No other command of the binary uses this crate.
 //!
 //! - `live` finds the facts on its own thread and gives them to GPUI.
 //! - `window` has the content of the window.
 //! - `tray` has the icon in the tray, with its menu.
 //! - `cancel` stops jobs.
+//! - `instance` makes sure that a queue has one app at most.
 
 mod cancel;
+mod instance;
 mod live;
 mod tray;
 mod window;
 
 use std::{panic, process};
 
+use futures::{StreamExt, channel::mpsc::unbounded};
 use gpui::{
     AnyWindowHandle, App, Bounds, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
     WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
-use hilera_core::{Paths, say};
+use hilera_core::{Paths, reason, say, sys};
 
 use cancel::Cancels;
+use instance::Instance;
 use live::Live;
 use tray::Tray;
 use window::MainWindow;
@@ -37,8 +41,28 @@ struct Main {
 }
 impl Global for Main {}
 
-/// Runs the app until the user quits it. It returns an error if the app cannot start.
-pub fn run(paths: Paths) -> Result<(), String> {
+/// What other processes know about this app.
+struct Public {
+    instance: Instance,
+    /// `hilera dashboard` waits until the window is open.
+    has_waiting_parent: bool,
+}
+impl Global for Public {}
+
+/// Runs the app until the user quits it. It returns an error if the app cannot start. If the app of
+/// this queue already runs, that app shows its window, and this returns immediately.
+///
+/// `in_background` is true if `sys::start_in_background` started this process.
+pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
+    let (wakes, mut woken) = unbounded();
+    sys::on_wake(move || {
+        let _ = wakes.unbounded_send(());
+    })
+    .map_err(|error| reason(&error))?;
+    // This comes before the search for a display, because the app that runs has one.
+    let Some(instance) = Instance::claim(&paths.dir)? else {
+        return Ok(());
+    };
     // Without a display, GPUI runs but shows nothing.
     if cfg!(target_os = "linux") && !has_display() {
         return Err("cannot open a window: there is no display".into());
@@ -61,6 +85,10 @@ pub fn run(paths: Paths) -> Result<(), String> {
         Live::start(paths.clone(), cx);
         Cancels::start(paths, cx);
         cx.set_global(Main::default());
+        cx.set_global(Public {
+            instance,
+            has_waiting_parent: in_background,
+        });
         set_commands(cx);
         Tray::start(cx);
         // Without a tray icon, nobody can open the window again on Linux.
@@ -70,9 +98,28 @@ pub fn run(paths: Paths) -> Result<(), String> {
             }
         })
         .detach();
+        cx.spawn(async move |cx| {
+            while woken.next().await.is_some() {
+                cx.update(show_window);
+            }
+        })
+        .detach();
         show_window(cx);
     });
     Ok(())
+}
+
+/// Tells other processes that the window is open.
+fn announce(cx: &mut App) {
+    let public = cx.global_mut::<Public>();
+    if let Err(error) = public.instance.announce() {
+        say!("a second start cannot find this app: {}", reason(&error));
+    }
+    if std::mem::take(&mut public.has_waiting_parent)
+        && let Err(error) = sys::is_ready()
+    {
+        say!("cannot answer the command: {}", reason(&error));
+    }
 }
 
 fn has_display() -> bool {
@@ -142,6 +189,7 @@ fn show_window(cx: &mut App) {
                     is_opening: false,
                 });
                 cx.activate(true);
+                announce(cx);
             }),
             Err(error) => {
                 say!("cannot open a window: {error:#}");
