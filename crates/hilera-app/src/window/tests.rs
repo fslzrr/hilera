@@ -495,3 +495,33 @@ fn the_list_of_finished_jobs_keeps_its_place() {
     assert_eq!((count, place), (42, 0), "a new job is visible at the top");
     assert_eq!(list(Vec::new()).0, 0);
 }
+
+#[test]
+fn the_window_draws_a_title_bar_only_if_the_desktop_does_not() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        Live::set(sample(), cx);
+        start_cancels(cx);
+    });
+    let (_, cx) = cx.add_window_view(MainWindow::new);
+    cx.simulate_resize(size(px(1180.), px(860.)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("title-bar"), None, "the desktop draws it");
+
+    let window = cx.windows()[0];
+    let tiling = gpui::Tiling::default();
+    cx.simulate_window_decorations_change(window, gpui::Decorations::Client { tiling });
+    cx.run_until_parked();
+    let bar = cx.debug_bounds("title-bar").expect("the window draws it");
+    assert_eq!(bar.origin, gpui::point(px(0.), px(0.)));
+    assert_eq!(bar.size.width, px(1180.));
+    let close = cx.debug_bounds("close-window").unwrap();
+    assert!(bar.contains(&close.center()));
+
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        cx.windows().is_empty(),
+        "the close button closes the window"
+    );
+}

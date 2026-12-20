@@ -5,6 +5,7 @@
 //! - `copy`: the buttons that copy a fact of a job
 //! - `charts`: the load of the last 30 minutes and the jobs of the last 12 hours
 //! - `history`: the finished jobs of the last 7 days
+//! - `title_bar`: the title bar on Linux desktops that do not draw one
 
 mod cancel;
 mod charts;
@@ -14,6 +15,7 @@ mod queue;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod title_bar;
 
 use std::{collections::HashSet, process::Command, rc::Rc, time::Duration};
 
@@ -138,7 +140,8 @@ impl Render for MainWindow {
         let snapshot = live.snapshot.clone();
         let now = now();
 
-        let content = div()
+        let bar = title_bar::is_needed(window).then(|| title_bar::title_bar(theme));
+        let frame = div()
             .id("main")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -154,8 +157,6 @@ impl Render for MainWindow {
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .bg(theme.background)
             .text_color(theme.ink)
             .when_some(self.font.clone(), |this, font| this.font_family(font))
@@ -163,12 +164,20 @@ impl Render for MainWindow {
             .line_height(px(19.))
             // All digits get the same width, so a clock does not move.
             .font_features(FontFeatures(vec![("tnum".into(), 1)].into()))
+            .children(bar);
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .p_4()
             .children(error.map(|error| warning(format!("Cannot read the queue: {error}"), theme)));
         let Some(snapshot) = snapshot else {
-            return content.child(div().text_color(theme.soft).child("Loading…"));
+            return frame.child(content.child(div().text_color(theme.soft).child("Loading…")));
         };
         let log_error = snapshot.log_error.as_ref();
-        content
+        let content = content
             .child(summary(&snapshot, now, theme))
             .children(
                 log_error.map(|error| warning(format!("Cannot read the log: {error}"), theme)),
@@ -195,7 +204,8 @@ impl Render for MainWindow {
                     )
                     .child(self.queue_card(&snapshot, now, theme, cx)),
             )
-            .child(self.history_card(&snapshot, theme, cx))
+            .child(self.history_card(&snapshot, theme, cx));
+        frame.child(content)
     }
 }
 
