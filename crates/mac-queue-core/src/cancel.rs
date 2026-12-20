@@ -9,9 +9,9 @@ use crate::{
     sys,
 };
 
-/// A waiting or active job of any `mac-queue` process.
+/// A waiting or active job of any `hilera` process.
 pub struct Entry {
-    /// The number of the `mac-queue` process of the job.
+    /// The number of the `hilera` process of the job.
     pub pid: i32,
     pub name: String,
     pub active: bool,
@@ -122,7 +122,7 @@ mod tests {
         })
     }
 
-    /// A process that takes the place of a `mac-queue` process.
+    /// A process that takes the place of a `hilera` process.
     fn start_sleep() -> Child {
         Command::new("sleep").arg("60").spawn().unwrap()
     }

@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread::sleep,
@@ -26,7 +26,7 @@ impl Queue {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mac-queue"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hilera"));
         command
             .args(args)
             .current_dir(self.0.path())
@@ -189,7 +189,7 @@ fn exit_codes_and_messages() {
     let times = |text: String| text.replace(|c: char| c.is_ascii_digit(), "");
     assert_eq!(
         times(stderr(&out)),
-        "mac-queue: \"a job\" starts after  s\nmac-queue: \"a job\" ends after  s\n"
+        "hilera: \"a job\" starts after  s\nhilera: \"a job\" ends after  s\n"
     );
 
     let out = queue.run(&["a job", "sh", "-c", "kill -KILL $$"]);
@@ -204,7 +204,7 @@ fn exit_codes_and_messages() {
     ] {
         let out = queue.run(args);
         assert_eq!(out.status.code(), Some(2));
-        assert!(stderr(&out).starts_with("Use: mac-queue"));
+        assert!(stderr(&out).starts_with("Use: hilera"));
     }
 }
 
@@ -232,7 +232,7 @@ fn a_command_that_cannot_run_fails_without_a_wait() {
         assert_eq!(out.status.code(), Some(127), "{program}");
         assert_eq!(
             stderr(&out),
-            format!("mac-queue: cannot run {program}: {reason}\n")
+            format!("hilera: cannot run {program}: {reason}\n")
         );
     }
     assert_eq!(queue.events().len(), 2, "only the blocker has events");
@@ -250,7 +250,7 @@ fn cancel_removes_a_waiting_job() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         stderr(&out),
-        "mac-queue: cancels \"a job\" (waiting)\nmac-queue: \"a job\" is canceled\n"
+        "hilera: cancels \"a job\" (waiting)\nhilera: \"a job\" is canceled\n"
     );
     assert_eq!(
         queue.status(),
@@ -324,7 +324,7 @@ fn a_stop_tells_once_that_it_cannot_search_for_child_processes() {
         let out = job.wait_with_output().unwrap();
         assert!(began.elapsed() < Duration::from_secs(40), "{reason}");
         assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-        let message = format!("mac-queue: cannot run ps: {reason}. Child processes");
+        let message = format!("hilera: cannot run ps: {reason}. Child processes");
         assert_eq!(
             stderr(&out).matches(&message).count(),
             1,
@@ -363,7 +363,7 @@ fn cancel_needs_a_process_number_if_two_jobs_have_the_same_name() {
     let out = queue.run(&["cancel", "same"]);
     assert_eq!(out.status.code(), Some(1));
     for job in [&first, &second] {
-        let line = format!("mac-queue: {} \"same\" (waiting)\n", job.id());
+        let line = format!("hilera: {} \"same\" (waiting)\n", job.id());
         assert!(stderr(&out).contains(&line), "{}", stderr(&out));
     }
 
@@ -382,7 +382,7 @@ fn cancel_never_stops_a_process_that_is_not_a_queue() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stderr(&out),
-        "mac-queue: cannot cancel \"a job\": no such job\n"
+        "hilera: cannot cancel \"a job\": no such job\n"
     );
 
     // Files of a killed queue, whose process number now belongs to this test process.
@@ -501,7 +501,7 @@ fn the_end_of_a_job_moves_old_events_to_another_file() {
 #[test]
 fn a_nested_call_does_not_wait() {
     let queue = Queue::new();
-    let inner = env!("CARGO_BIN_EXE_mac-queue");
+    let inner = env!("CARGO_BIN_EXE_hilera");
     let out = queue.run(&["outer", inner, "--low", "inner", "sh", "-c", "exit 6"]);
     assert_eq!(out.status.code(), Some(6));
     assert!(!stderr(&out).contains("inner"), "{}", stderr(&out));
@@ -652,4 +652,45 @@ fn a_terminal_stop_reaches_the_job() {
     kill_process_group(Pid::from_child(&job), Signal::INT).unwrap();
     assert_eq!(code(job), Some(143));
     until_gone(child);
+}
+
+#[test]
+fn the_old_name_works_through_links_and_keeps_its_messages() {
+    let queue = Queue::new();
+    // As on the Mac: a link in another folder, to the link "mac-queue", to the program.
+    let old = queue.path("mac-queue");
+    symlink(env!("CARGO_BIN_EXE_hilera"), &old).unwrap();
+    let folder = queue.path("tools");
+    fs::create_dir(&folder).unwrap();
+    let link = folder.join("mac-queue");
+    symlink(&old, &link).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut command = Command::new(&link);
+        command.args(args).env("MAC_QUEUE_DIR", queue.0.path());
+        stderr(&command.env_remove("MAC_QUEUE_HELD").output().unwrap())
+    };
+    let text = run(&["a job", "true"]);
+    assert!(text.starts_with("mac-queue: \"a job\" starts"), "{text}");
+    assert!(run(&[]).starts_with("Use: mac-queue "));
+}
+
+#[test]
+fn the_default_folder_is_made_in_the_home_folder() {
+    let queue = Queue::new();
+    let out = queue
+        .command(&["a job", "true"])
+        .env_remove("MAC_QUEUE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("HOME", queue.0.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support/hilera"
+    } else {
+        ".local/state/hilera"
+    };
+    assert!(queue.path(data).join("queue/lock").exists());
+    assert!(queue.path(data).join("events.jsonl").exists());
 }
