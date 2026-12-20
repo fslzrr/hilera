@@ -118,7 +118,8 @@ fn show_window(cx: &mut App) {
             }),
             Err(error) => {
                 say!("cannot open a window: {error:#}");
-                cx.update(|cx| cx.quit());
+                // On macOS, "quit" ends the process with code 0, and "run" does not return.
+                process::exit(1);
             }
         }
     })
