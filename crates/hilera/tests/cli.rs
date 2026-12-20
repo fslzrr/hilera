@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use hilera_core::HELD;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -30,12 +31,16 @@ impl Queue {
         command
             .args(args)
             .current_dir(self.0.path())
-            .env("MAC_QUEUE_DIR", self.0.path())
-            .env_remove("MAC_QUEUE_LOG")
-            // The tests themselves can run as a job of the real queue.
-            .env_remove("MAC_QUEUE_HELD")
+            .env("HILERA_DIR", self.0.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // The tests themselves can run as a job of the real queue.
+        for name in ["HILERA_LOG", "MAC_QUEUE_DIR", "MAC_QUEUE_LOG"] {
+            command.env_remove(name);
+        }
+        for name in HELD {
+            command.env_remove(name);
+        }
         command
     }
 
@@ -431,10 +436,13 @@ fn a_caller_that_ignores_chld_gets_the_exit_code() {
     command
         .args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV"])
         .arg(queue_command.get_program())
-        .args(queue_command.get_args())
-        .env("MAC_QUEUE_DIR", queue.0.path())
-        .env_remove("MAC_QUEUE_LOG")
-        .env_remove("MAC_QUEUE_HELD");
+        .args(queue_command.get_args());
+    for (name, value) in queue_command.get_envs() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     assert_eq!(command.output().unwrap().status.code(), Some(3));
 }
 
@@ -479,7 +487,7 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
     let queue = Queue::new();
     let out = queue
         .command(&["a job", "sh", "-c", "exit 4"])
-        .env("MAC_QUEUE_LOG", "/no/such/folder/log")
+        .env("HILERA_LOG", "/no/such/folder/log")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
@@ -671,8 +679,11 @@ fn the_old_name_works_through_links_and_keeps_its_messages() {
 
     let run = |args: &[&str]| {
         let mut command = Command::new(&link);
-        command.args(args).env("MAC_QUEUE_DIR", queue.0.path());
-        stderr(&command.env_remove("MAC_QUEUE_HELD").output().unwrap())
+        command.args(args).env("HILERA_DIR", queue.0.path());
+        for name in ["HILERA_LOG", "MAC_QUEUE_LOG"].into_iter().chain(HELD) {
+            command.env_remove(name);
+        }
+        stderr(&command.output().unwrap())
     };
     let text = run(&["a job", "true"]);
     assert!(text.starts_with("mac-queue: \"a job\" starts"), "{text}");
@@ -680,11 +691,61 @@ fn the_old_name_works_through_links_and_keeps_its_messages() {
 }
 
 #[test]
+fn a_call_with_only_the_old_variables_uses_its_own_queue() {
+    let queue = Queue::new();
+    let home = queue.path("home");
+    fs::create_dir(&home).unwrap();
+    let out = queue
+        .command(&["a job", "true"])
+        .env_remove("HILERA_DIR")
+        .env("MAC_QUEUE_DIR", queue.0.path())
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(queue.events().len(), 3);
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0, "the default queue");
+}
+
+#[test]
+fn a_nested_call_works_between_versions_with_the_old_and_the_new_name() {
+    // A job has both names, so a nested call of another version also knows that it must not wait.
+    let queue = Queue::new();
+    let out = queue.run(&["a job", "sh", "-c", "echo $HILERA_HELD $MAC_QUEUE_HELD"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1 1\n");
+
+    // One name is enough. A job of the old version has only the old name.
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let mut calls = HELD.map(|name| {
+        let call = queue.command(&["inner", "true"]).env(name, "1").spawn();
+        (name, call.unwrap())
+    });
+    let began = Instant::now();
+    let ended = calls.each_mut().map(|(name, call)| {
+        while call.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(10) {
+            sleep(Duration::from_millis(20));
+        }
+        (
+            *name,
+            call.try_wait().unwrap().and_then(|status| status.code()),
+        )
+    });
+    // The blocker ends before the test can fail, so that no process stays.
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    for (_, call) in calls {
+        code(call);
+    }
+    assert_eq!(ended, HELD.map(|name| (name, Some(0))), "a call waited");
+}
+
+#[test]
 fn the_default_folder_is_made_in_the_home_folder() {
     let queue = Queue::new();
     let out = queue
         .command(&["a job", "true"])
-        .env_remove("MAC_QUEUE_DIR")
+        .env_remove("HILERA_DIR")
         .env_remove("XDG_STATE_HOME")
         .env("HOME", queue.0.path())
         .output()

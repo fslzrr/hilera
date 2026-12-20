@@ -78,7 +78,7 @@ pub fn write(log: &Path, mut event: Value) {
 pub(crate) fn move_old(log: &Path, now: f64) -> io::Result<Option<PathBuf>> {
     // This comes before the open, because the open of a named pipe can wait forever.
     let found = fs::metadata(log)?;
-    // The new log belongs to the user of this process. After a move by "sudo mac-queue", the jobs of
+    // The new log belongs to the user of this process. After a move by "sudo hilera", the jobs of
     // the normal user could not write to it. So only a job of the owner moves events.
     if !found.is_file() || !sys::is_own(&found) {
         return Ok(None);

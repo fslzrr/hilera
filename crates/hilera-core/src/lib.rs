@@ -33,6 +33,10 @@ pub fn tool_name() -> &'static str {
     }
 }
 
+/// A job has these variables. A command that finds one of them does not wait for its own job. A job
+/// gets both names, because a nested call can be another version of the program.
+pub const HELD: [&str; 2] = ["HILERA_HELD", "MAC_QUEUE_HELD"];
+
 /// Prints a line for the user. A closed error output must not stop a job, so this ignores errors.
 #[macro_export]
 macro_rules! say {

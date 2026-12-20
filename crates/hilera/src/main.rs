@@ -8,7 +8,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use hilera_core::{Entry, Job, Paths, Queue, reason, say, sys, tool_name};
+use hilera_core::{Entry, HELD, Job, Paths, Queue, reason, say, sys, tool_name};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
@@ -59,7 +59,8 @@ fn job(args: Vec<OsString>) -> Option<Job> {
 }
 
 fn is_held() -> bool {
-    env::var_os("MAC_QUEUE_HELD").is_some_and(|value| !value.is_empty() && value != "0")
+    let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0");
+    HELD.into_iter().any(is_set)
 }
 
 fn status(queue: &Queue) -> io::Result<()> {
@@ -103,12 +104,12 @@ fn cancel(queue: &Queue, which: &str) -> io::Result<u8> {
 fn dashboard(queue: &Queue) -> io::Result<u8> {
     let page = env::current_exe()?
         .canonicalize()?
-        .with_file_name("mac-queue-dashboard.py");
+        .with_file_name("hilera-dashboard.py");
     let error = sys::replace(
         Command::new("/usr/bin/python3")
             .arg(&page)
-            .env("MAC_QUEUE_DIR", &queue.paths.dir)
-            .env("MAC_QUEUE_LOG", &queue.paths.log),
+            .env("HILERA_DIR", &queue.paths.dir)
+            .env("HILERA_LOG", &queue.paths.log),
     );
     say!("cannot run {}: {}", page.display(), reason(&error));
     Ok(127)
