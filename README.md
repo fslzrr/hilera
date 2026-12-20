@@ -1,6 +1,6 @@
 # mac-queue
 
-`mac-queue` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait in the order in which they came.
+`mac-queue` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them.
 
 ## Use
 
@@ -36,7 +36,28 @@ cargo run -- cancel "<job>"
 
 The command returns when the job and its child processes ended. A process that fully detaches from the job, as a daemon does, continues to run. The same is true for a process of another user, for example a command that the job starts with `sudo`. If `sudo` is the command of the job itself, `cancel` waits until it ends. To find child processes in other process groups, the queue uses `ps`. If `ps` cannot run or gives no answer for 5 seconds, the job shows a message and these processes can continue to run. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find jobs of the Perl tool, or a command that still runs after `kill -9` of its `mac-queue` process.
 
-The Rust version is different in these points:
+The Rust version runs the waiting jobs in this order:
+
+1. Jobs that waited 20 minutes or more, normal and low. The job that came first runs first.
+2. Other normal jobs, in the order in which they came.
+3. Other low jobs, in the order in which they came.
+
+A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. The Perl version does not have the limit of 20 minutes. The dashboard does not know this limit either, so it can show the waiting jobs in a different order. `status` shows the right order.
+
+The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
+
+| | No limit | Limit only | Limit and short jobs first |
+| --- | --- | --- | --- |
+| Total wait | 24.4 h | 23.3 h | 23.2 h |
+| Normal job, median wait | 149 s | 179 s | 115 s |
+| Normal job, longest wait | 17 min | 23 min | 26 min |
+| Low job, longest wait | 104 min | 35 min | 35 min |
+
+With the real arrival times, the limit gives almost all of the gain in the total wait. The estimates are weak, because runs of the same script can take very different times. Short jobs first still gives normal jobs a shorter median wait, but a longer maximum.
+
+The result for the total wait depends on the exact arrival times. The replay also ran with small random changes to them, 40 times for each size of change. Short jobs first then saved 0.1 to 0.5 h more than the limit only for changes of up to 1 minute, and 1.4 h for changes of up to 5 minutes. These are mean values.
+
+The Rust version is also different in these points:
 
 - Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job. The queue does not read scripts: if the interpreter in the `#!` line is missing, the job fails only after the wait.
 - If a command still runs 60 seconds after a stop signal, the queue ends it by force. Child processes that still run after the command ends get 60 more seconds.

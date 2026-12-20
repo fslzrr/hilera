@@ -2,12 +2,12 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread::sleep,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
@@ -151,6 +151,32 @@ fn jobs_run_in_order_and_low_jobs_run_last() {
         "normal1\nnormal2\nlow1\nlow2\n"
     );
     assert_eq!(queue.status(), "active: nothing\n");
+}
+
+#[test]
+fn a_low_job_that_waited_20_minutes_runs_before_a_normal_job() {
+    let queue = Queue::new();
+    // The ticket of a low job that waits for 21 minutes. This test is its process.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let time = now.as_secs_f64() - 21.0 * 60.0;
+    let ticket = queue.path(&format!("1-{time:017.6}-{}", std::process::id()));
+    fs::write(&ticket, "old low\n").unwrap();
+    let lock = File::open(&ticket).unwrap();
+    lock.lock().unwrap();
+
+    let job = queue.start_waiting(&["normal", "true"], "normal");
+    assert_eq!(
+        queue.status(),
+        "active: nothing\nwaiting 1: old low\nwaiting 2: normal\n"
+    );
+    // The queue is free, but the normal job does not take its place.
+    sleep(Duration::from_secs(1));
+    assert_eq!(queue.events().len(), 1, "the normal job did not start");
+
+    lock.unlock().unwrap();
+    let out = job.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stderr(&out).contains("Active: nothing. Waiting before it: 1\n"));
 }
 
 #[test]
