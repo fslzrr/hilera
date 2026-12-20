@@ -29,10 +29,15 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
+      - name: Install the libraries for the window
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy without the app
+        run: cargo clippy -p hilera --locked --no-default-features -- -D warnings
       - name: Build
         run: cargo build --workspace --locked
       - name: Tests

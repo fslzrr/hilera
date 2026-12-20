@@ -9,7 +9,8 @@ hilera "<ticket and purpose>" <command> [arguments]
 hilera --low "<job>" <command>   # goes after the normal jobs
 hilera status                    # shows the active job and the waiting jobs
 hilera cancel "<job>"            # stops a waiting or active job
-hilera dashboard                 # opens http://127.0.0.1:4177/
+hilera app                       # opens a window that shows the queue
+hilera dashboard                 # opens the web page http://127.0.0.1:4177/
 ```
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
@@ -20,10 +21,24 @@ Do not use `kill -9` to stop a job, because its command then continues to run.
 - `hilera-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `hilera-dashboard.html`: the live page.
 - `crates/hilera`: the command-line tool in Rust.
-- `crates/hilera-core`: the Rust library that the command-line tool and the later app share.
+- `crates/hilera-core`: the Rust library that the command-line tool and the app share.
+- `crates/hilera-app`: the window, with GPUI. Only the command `hilera app` uses it.
 - `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
 
 The first three files must stay in the same folder.
+
+## The window
+
+The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
+
+The command `hilera app` runs until you close the window. To continue to use the terminal, start `hilera app &`.
+
+The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. On Linux, the CPU use of a process is the mean value since its start.
+
+The app and the web page can show different values:
+
+- The app shows the waiting jobs in the order in which they run. The web page does not know the limit of 20 minutes.
+- The app uses all jobs of the last 7 days for its list and for the expected times. The web page uses the last 200 jobs at most.
 
 ## Install
 
@@ -36,6 +51,8 @@ mv hilera.new hilera
 ```
 
 The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. A pull of the repository does not update `hilera`.
+
+On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, build with `--no-default-features`. This program has no window and does not need these packages.
 
 To keep a way back, copy `hilera` to another name before you replace it. To go back, copy that file to `hilera.new` and run the `mv` command.
 
@@ -53,7 +70,7 @@ The queue runs the waiting jobs in this order:
 2. Other normal jobs, in the order in which they came.
 3. Other low jobs, in the order in which they came.
 
-A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. The dashboard does not know the limit of 20 minutes, so it can show the waiting jobs in a different order. `status` shows the right order.
+A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. The web page does not know the limit of 20 minutes, so it can show the waiting jobs in a different order. `status` and the window show the right order.
 
 The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
 
@@ -88,8 +105,11 @@ GitHub Actions runs these checks on macOS and Linux for each pull request and ea
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
+cargo clippy -p hilera --locked --no-default-features -- -D warnings
 cargo test --workspace --locked --no-fail-fast
 ```
+
+A test draws the window with sample facts. To see the picture on macOS, set `HILERA_PICTURE` to the path of a new PNG file and run `cargo test -p hilera-app window`.
 
 ## Data and configuration
 

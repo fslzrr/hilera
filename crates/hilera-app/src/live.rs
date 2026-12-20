@@ -65,6 +65,16 @@ impl Live {
         .detach();
     }
 
+    /// Uses these facts and starts no thread.
+    #[cfg(test)]
+    pub fn set(snapshot: Snapshot, cx: &mut App) {
+        let live = cx.new(|_| Self {
+            snapshot: Some(snapshot),
+            error: None,
+        });
+        cx.set_global(Shared(live));
+    }
+
     pub fn global(cx: &App) -> Entity<Self> {
         cx.global::<Shared>().0.clone()
     }
@@ -167,18 +177,38 @@ mod tests {
     }
 
     #[test]
-    fn the_thread_sends_the_first_facts_and_ends() {
+    fn the_thread_sends_the_facts_and_each_change() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             dir: dir.path().into(),
             log: dir.path().join("events.jsonl"),
         };
+        let log = paths.log.clone();
         let (updates, mut received) = unbounded();
         let thread = thread::spawn(move || collect(paths, &updates));
-        let next = || futures::executor::block_on(received.next());
-        let mut next = next;
-        assert_eq!(next().unwrap().unwrap().loads.len(), 0);
-        assert_eq!(next().unwrap().unwrap().loads.len(), 1);
+        let mut next = || {
+            futures::executor::block_on(received.next())
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(next().loads.len(), 0);
+        assert_eq!(next().loads.len(), 1);
+
+        // No process has this number, so this job was killed.
+        let now = hilera_core::now();
+        let pid = i32::MAX;
+        let event = format!(
+            "{{\"event\": \"queued\", \"id\": \"1\", \"t\": {now}, \"pid\": {pid}, \"name\": \"a job\"}}\n"
+        );
+        fs::write(log, event).unwrap();
+        let snapshot = next();
+        assert_eq!(snapshot.finished[0].name, "a job");
+        assert_eq!(
+            snapshot.loads.len(),
+            1,
+            "it came before the next measurement"
+        );
+
         drop(received);
         // The next measurement sees that nobody receives the facts.
         thread.join().unwrap();

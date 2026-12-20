@@ -13,10 +13,12 @@ publish = false
 hilera-app = { path = "crates/hilera-app" }
 hilera-core = { path = "crates/hilera-core" }
 futures = "0.3"
-# These two must have the same version.
+# These crates must have the same version.
 gpui = "=0.3.0"
 # runtime_shaders: the build then does not need the Metal Toolchain of Xcode.
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui_platform_apple = "=0.3.0"
+jiff = "1"
 libc = "0.2"
 notify = "9"
 regex-lite = "0.1"
