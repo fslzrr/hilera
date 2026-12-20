@@ -687,12 +687,24 @@ fn a_stop_that_cannot_reach_the_command_shows_a_message() {
     let queue = Queue::new();
     let mut job = queue.start(&["a job", "perl", "-e", script]);
     queue.pid("ready");
-    let mut lines = BufReader::new(job.stderr.take().unwrap()).lines();
+    let mut lines = BufReader::new(job.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
     send(&job, Signal::TERM);
-    let message = "hilera: cannot stop the command: No such process. It can continue to run";
-    assert!(lines.any(|line| line.unwrap() == message));
+    let is_message = |line: &String| line.starts_with("hilera: cannot stop the command: ");
+    let mut seen = Vec::new();
+    while !seen.last().is_some_and(is_message) {
+        let Some(line) = lines.next() else {
+            panic!("no message: {seen:#?}{:#?}", queue.events());
+        };
+        seen.push(line);
+    }
+    // macOS can keep an empty group for a moment. It then gives the second reason.
+    let reasons = ["No such process", "Operation not permitted"];
+    let message = seen.last().unwrap();
+    assert!(reasons.iter().any(|r| message.contains(r)), "{seen:#?}");
     fs::write(queue.path("go"), "").unwrap();
-    assert!(!lines.any(|line| line.unwrap() == message), "only once");
+    assert!(!lines.any(|line| is_message(&line)), "only once");
     assert_eq!(code(job), Some(0));
 }
 
