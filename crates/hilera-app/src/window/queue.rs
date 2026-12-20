@@ -55,12 +55,6 @@ impl MainWindow {
     ) -> impl IntoElement {
         let job = &active.job;
         let ran = now - job.started.unwrap_or(now);
-        let left = job.expected.map(|time| time - ran);
-        let text = match left {
-            None => "usual time not known".to_string(),
-            Some(left) if left > 0.0 => format!("about {} left", duration(left)),
-            Some(_) => "longer than usual".to_string(),
-        };
         let time = div()
             .flex_none()
             .text_right()
@@ -74,7 +68,7 @@ impl MainWindow {
                     .text_color(theme.signal)
                     .child(clock(ran)),
             )
-            .child(text);
+            .child(job.time_left(now));
         let bar = job.expected.map(|expected| {
             let part = (ran / expected.max(1.0)).clamp(0.0, 1.0) as f32;
             div()
@@ -103,6 +97,13 @@ impl MainWindow {
             ("Uses", text + end)
         });
         let is_open = self.open.contains(&job.id);
+        let cancel = if active.has_queue {
+            self.cancel_job(job, theme, cx)
+        } else {
+            let text = "Cannot cancel this job: its queue process is gone.";
+            let text = div().pt_2().text_size(px(13.)).child(text);
+            is_open.then(|| text.text_color(theme.soft))
+        };
         div()
             .flex_none()
             .px_4()
@@ -112,6 +113,7 @@ impl MainWindow {
             .children(bar)
             .children((!active.steps.is_empty()).then(|| steps(active, now, theme)))
             .when(is_open, |this| this.child(details(job, usage, theme)))
+            .children(cancel)
     }
 
     fn waiting_job(
@@ -154,6 +156,7 @@ impl MainWindow {
             .when(self.open.contains(&job.id), |this| {
                 this.child(details(job, None, theme))
             })
+            .children(self.cancel_job(job, theme, cx))
     }
 
     /// The main line of a job. A click shows or hides the details.

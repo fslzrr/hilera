@@ -3,8 +3,12 @@
 //!
 //! - `live` finds the facts on its own thread and gives them to GPUI.
 //! - `window` has the content of the window.
+//! - `tray` has the icon in the tray, with its menu.
+//! - `cancel` stops jobs.
 
+mod cancel;
 mod live;
+mod tray;
 mod window;
 
 use std::{panic, process};
@@ -15,17 +19,23 @@ use gpui::{
 };
 use hilera_core::{Paths, say};
 
+use cancel::Cancels;
 use live::Live;
+use tray::Tray;
 use window::MainWindow;
 
 const NAME: &str = "Hilera";
 
 actions!(hilera, [CloseWindow, Quit]);
 
-/// The window that is open or was open last.
+/// The state of the main window. The app has one window at most.
 #[derive(Default)]
-struct LastWindow(Option<AnyWindowHandle>);
-impl Global for LastWindow {}
+struct Main {
+    /// The window that is open or was open last.
+    window: Option<AnyWindowHandle>,
+    is_opening: bool,
+}
+impl Global for Main {}
 
 /// Runs the app until the user quits it. It returns an error if the app cannot start.
 pub fn run(paths: Paths) -> Result<(), String> {
@@ -48,13 +58,15 @@ pub fn run(paths: Paths) -> Result<(), String> {
     }));
     app.run(move |cx| {
         panic::set_hook(usual);
-        Live::start(paths, cx);
-        cx.set_global(LastWindow::default());
+        Live::start(paths.clone(), cx);
+        Cancels::start(paths, cx);
+        cx.set_global(Main::default());
         set_commands(cx);
+        Tray::start(cx);
         // Without a tray icon, nobody can open the window again on Linux.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            if cx.windows().is_empty() && !Tray::is_visible(cx) {
+                quit(cx);
             }
         })
         .detach();
@@ -69,8 +81,15 @@ fn has_display() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// Ends the app. The queue and its jobs continue.
+fn quit(cx: &mut App) {
+    // On macOS, the code after `run` does not run, so the icon must go now.
+    Tray::remove(cx);
+    cx.quit();
+}
+
 fn set_commands(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| quit(cx));
     let (quit, close) = if cfg!(target_os = "macos") {
         ("cmd-q", "cmd-w")
     } else {
@@ -89,12 +108,17 @@ fn set_commands(cx: &mut App) {
 
 /// Opens the window, or brings it to the front if it is already open.
 fn show_window(cx: &mut App) {
-    if let Some(window) = cx.global::<LastWindow>().0
+    let main = cx.global_mut::<Main>();
+    if main.is_opening {
+        return;
+    }
+    if let Some(window) = main.window
         && window.update(cx, |_, w, _| w.activate_window()).is_ok()
     {
         cx.activate(true);
         return;
     }
+    cx.global_mut::<Main>().is_opening = true;
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -113,15 +137,53 @@ fn show_window(cx: &mut App) {
         });
         match opened.await {
             Ok(window) => cx.update(|cx| {
-                cx.set_global(LastWindow(Some(window.into())));
+                cx.set_global(Main {
+                    window: Some(window.into()),
+                    is_opening: false,
+                });
                 cx.activate(true);
             }),
             Err(error) => {
                 say!("cannot open a window: {error:#}");
+                // The app also ends if it has an icon in the tray. Without a window, nobody sees this
+                // message, and the next start of the app shows it in the terminal.
                 // On macOS, "quit" ends the process with code 0, and "run" does not return.
                 process::exit(1);
             }
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use hilera_core::dashboard::Snapshot;
+
+    #[test]
+    fn two_requests_at_the_same_time_open_one_window() {
+        let cx = TestAppContext::single();
+        let dir = std::path::PathBuf::from("/dev/null/queue");
+        let log = dir.join("events.jsonl");
+        cx.update(|cx| {
+            Live::set(Snapshot::default(), cx);
+            Cancels::start(Paths { dir, log }, cx);
+            cx.set_global(Main::default());
+            show_window(cx);
+            show_window(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(show_window);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+
+        let window = cx.windows()[0];
+        cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
+            .unwrap();
+        cx.update(show_window);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "it opens again");
+    }
 }

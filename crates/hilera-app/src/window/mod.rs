@@ -1,9 +1,11 @@
 //! The content of the main window.
 //!
 //! - `queue`: the active job and the waiting jobs
+//! - `cancel`: the button that cancels a job
 //! - `charts`: the load of the last 30 minutes and the jobs of the last 12 hours
 //! - `history`: the finished jobs of the last 7 days
 
+mod cancel;
 mod charts;
 mod history;
 mod queue;
@@ -23,7 +25,7 @@ use hilera_core::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 
-use crate::{CloseWindow, live::Live};
+use crate::{CloseWindow, cancel::Cancels, live::Live};
 use theme::{Theme, icon};
 
 pub struct MainWindow {
@@ -50,6 +52,8 @@ impl MainWindow {
             cx.notify();
         })
         .detach();
+        cx.observe(&Cancels::global(cx), |_, _, cx| cx.notify())
+            .detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         // The clocks run each second, also when the queue does not change.
@@ -64,6 +68,9 @@ impl MainWindow {
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A button or a job with the focus can disappear.
+        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx))
+            .detach();
         let mut this = Self {
             focus,
             font: desktop_font(cx),

@@ -5,7 +5,8 @@ use std::{
 
 use crate::{
     Queue,
-    queue::{is_locked, ticket_pid},
+    dashboard::JobView,
+    queue::{ActiveJob, is_locked, ticket_pid},
     sys,
 };
 
@@ -15,9 +16,32 @@ pub struct Entry {
     pub pid: i32,
     pub name: String,
     pub active: bool,
+    identity: Identity,
     /// The ticket or the file `active`. The process of the job holds a lock on it. The lock proves
     /// that `pid` is still that process, and its release tells that the job ended.
     file: File,
+}
+
+/// What makes a job different from a later job with the same name and process number.
+enum Identity {
+    /// The name of the ticket of a waiting job.
+    Ticket(String),
+    /// The start of the active job, in seconds since 1970.
+    Start(f64),
+}
+
+impl Entry {
+    /// Tells if this is the job that a window showed some time ago. The job can have started since.
+    fn is(&self, job: &JobView) -> bool {
+        Some(self.pid) == job.pid
+            && match (&self.identity, job.started) {
+                (Identity::Ticket(id), None) => *id == job.id,
+                (Identity::Start(start), Some(shown)) => *start == shown,
+                // The process number is still in use, and the name is the same.
+                (Identity::Start(_), None) => self.name == job.name.trim_end_matches('\n'),
+                (Identity::Ticket(_), Some(_)) => false,
+            }
+    }
 }
 
 impl Queue {
@@ -34,6 +58,7 @@ impl Queue {
                     pid,
                     name,
                     active: false,
+                    identity: Identity::Ticket(id),
                     file,
                 });
             }
@@ -45,6 +70,20 @@ impl Queue {
             entries.insert(0, active);
         }
         Ok(entries)
+    }
+
+    /// The entry of an active or waiting job of a snapshot, or `None` if the job ended. It can be
+    /// active now although it waits in the snapshot.
+    pub fn find(&self, job: &JobView) -> io::Result<Option<Entry>> {
+        let found = self.entries()?.into_iter().find(|entry| entry.is(job));
+        let runs_alone =
+            |active: ActiveJob| Some(active.pid) == job.pid && Some(active.since) == job.started;
+        if found.is_none() && self.active_job().is_some_and(runs_alone) {
+            return Err(io::Error::other(
+                "its queue process is gone, so hilera cannot stop its command",
+            ));
+        }
+        Ok(found)
     }
 
     /// Stops a job and waits until it ended, with its child processes. It does nothing if the job
@@ -64,16 +103,41 @@ impl Queue {
             return Ok(());
         }
         // The job can start after the caller got the entry, or just before the stop reaches it.
-        match self.active_entry() {
-            Some(active) if active.pid == entry.pid && active.name == entry.name => {
+        match self.started(entry) {
+            Some(active) => {
                 // A second stop can cut off the clean-up of the job.
                 if !stopped {
                     sys::stop(active.pid)?;
                 }
                 until_unlocked(&active.file)
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
+    }
+
+    /// As `cancel`, but only for a job that waits. If the job is active now, this returns false and
+    /// sends no signal. A job that starts in the instant before the signal still stops.
+    pub fn cancel_waiting(&self, entry: &Entry) -> io::Result<bool> {
+        // A job that starts writes "active" before it releases its ticket. So this reads "active"
+        // after the ticket, and it cannot miss that job.
+        let waits = is_locked(&entry.file);
+        if entry.active || self.started(entry).is_some() {
+            return Ok(false);
+        }
+        if waits {
+            sys::stop(entry.pid)?;
+            until_unlocked(&entry.file)?;
+            if let Some(active) = self.started(entry) {
+                until_unlocked(&active.file)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The entry of a job that waited before and is active now.
+    fn started(&self, entry: &Entry) -> Option<Entry> {
+        self.active_entry()
+            .filter(|active| active.pid == entry.pid && active.name == entry.name)
     }
 
     fn active_entry(&self) -> Option<Entry> {
@@ -81,7 +145,8 @@ impl Queue {
         let mut parts = text.splitn(3, '\t');
         Some(Entry {
             pid: parts.next()?.parse().ok()?,
-            name: parts.nth(1)?.to_string(),
+            identity: Identity::Start(parts.next()?.parse().ok()?),
+            name: parts.next()?.to_string(),
             active: true,
             file,
         })
@@ -106,7 +171,7 @@ fn until_unlocked(file: &File) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::Paths;
+    use crate::{Paths, dashboard::sample_job as view};
     use std::{
         fs,
         io::Write,
@@ -184,5 +249,81 @@ mod tests {
         });
         queue.cancel(&entries[0]).unwrap();
         assert_eq!(end.join().unwrap().signal(), Some(15));
+    }
+
+    #[test]
+    fn cancel_waiting_does_not_stop_a_job_that_started() {
+        let _guard = crate::test_guard::starts_processes();
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue(&dir);
+        let mut job = start_sleep();
+        let pid = job.id();
+        let id = format!("0-1.0-{pid}");
+        let ticket = write_locked(&queue, &id, "a job\n");
+        let entry = queue.entries().unwrap().remove(0);
+
+        // At first the job has both files, and then only "active".
+        let active = write_locked(&queue, "active", &format!("{pid}\t1.0\ta job"));
+        assert!(!queue.cancel_waiting(&entry).unwrap());
+        fs::remove_file(queue.paths.dir.join(&id)).unwrap();
+        ticket.unlock().unwrap();
+        assert!(!queue.cancel_waiting(&entry).unwrap());
+        let active_entry = queue.entries().unwrap().remove(0);
+        assert!(!queue.cancel_waiting(&active_entry).unwrap());
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert!(job.try_wait().unwrap().is_none(), "it still runs");
+
+        // Another job is active, and this one waits.
+        fs::remove_file(queue.paths.dir.join("active")).unwrap();
+        active.unlock().unwrap();
+        let ticket = write_locked(&queue, &id, "a job\n");
+        let entry = queue.entries().unwrap().remove(0);
+        let end = thread::spawn(move || {
+            let status = job.wait().unwrap();
+            ticket.unlock().unwrap();
+            status
+        });
+        assert!(queue.cancel_waiting(&entry).unwrap());
+        assert_eq!(end.join().unwrap().signal(), Some(15));
+        assert!(queue.cancel_waiting(&entry).unwrap(), "it ended before");
+    }
+
+    #[test]
+    fn find_gets_exactly_the_job_that_the_window_showed() {
+        let _guard = crate::test_guard::starts_processes();
+        let dir = tempfile::tempdir().unwrap();
+        let queue = queue(&dir);
+        let pid = std::process::id();
+        let id = format!("0-1.0-{pid}");
+        let ticket = write_locked(&queue, &id, "a job\n");
+        let mut waiting = view("a job");
+        waiting.id = id.clone();
+        waiting.pid = Some(pid as i32);
+        let find = |job: &JobView| queue.find(job).unwrap().map(|entry| entry.active);
+        assert_eq!(find(&waiting), Some(false));
+
+        // Another job with the same name and process number.
+        let mut other = waiting.clone();
+        other.id = format!("0-2.0-{pid}");
+        assert_eq!(find(&other), None);
+
+        let active = write_locked(&queue, "active", &format!("{pid}\t5.0\ta job"));
+        fs::remove_file(queue.paths.dir.join(id)).unwrap();
+        ticket.unlock().unwrap();
+        assert_eq!(find(&waiting), Some(true), "it started");
+        let mut running = waiting.clone();
+        running.started = Some(5.0);
+        assert_eq!(find(&running), Some(true));
+        running.started = Some(4.0);
+        assert_eq!(find(&running), None, "an earlier job");
+
+        // "kill -9" of the queue process: only the command still holds its lock.
+        running.started = Some(5.0);
+        active.unlock().unwrap();
+        let lock = queue.open_lock().unwrap();
+        lock.lock().unwrap();
+        assert!(queue.find(&running).is_err());
+        lock.unlock().unwrap();
+        assert_eq!(find(&running), None);
     }
 }
