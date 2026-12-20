@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Div, FontWeight, Hsla, Pixels, Role, SharedString, Window, canvas, div,
-    prelude::*, px,
+    App, Bounds, Context, Div, FontWeight, Hsla, MouseButton, Pixels, Role, SharedString, Window,
+    canvas, div, prelude::*, px,
 };
 use hilera_core::dashboard::JobView;
 
@@ -59,7 +59,9 @@ impl MainWindow {
 ///
 /// When a job ends, the jobs below it move up. Their buttons can then be under a mouse that was
 /// about to click something else. So a click with the mouse counts only if the button was at the
-/// same place for `SETTLE`. A key always goes to the button that has the focus.
+/// same place for `SETTLE` before the press. A click that does not count starts that time again, so
+/// a person who clicks many times cancels one job only. A key always goes to the button that has the
+/// focus.
 #[derive(IntoElement)]
 struct Button {
     id: SharedString,
@@ -88,8 +90,45 @@ impl Button {
     }
 }
 
-/// The place of a button in the window, and since when it is there.
-type Place = Option<(Bounds<Pixels>, Instant)>;
+/// What a button knows about its place in the window and about the mouse.
+#[derive(Default)]
+struct Place {
+    bounds: Bounds<Pixels>,
+    /// The time when the button came to this place, or of the last press or click that did not
+    /// count. This is `None` before the first drawing.
+    since: Option<Instant>,
+    is_press_valid: bool,
+}
+
+impl Place {
+    fn draw(&mut self, bounds: Bounds<Pixels>, now: Instant) {
+        if self.since.is_none() || self.bounds != bounds {
+            self.bounds = bounds;
+            self.since = Some(now);
+        }
+    }
+
+    fn press(&mut self, click_count: usize, now: Instant) {
+        self.is_press_valid = self.accepts(click_count, now);
+    }
+
+    /// Tells if the click counts.
+    fn release(&mut self, click_count: usize, now: Instant) -> bool {
+        self.accepts(click_count, now) && self.is_press_valid
+    }
+
+    fn accepts(&mut self, click_count: usize, now: Instant) -> bool {
+        let is_settled = self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= SETTLE);
+        // The second click of a double click belongs to the first one.
+        let accepts = is_settled && click_count == 1;
+        if !accepts {
+            self.since = Some(now);
+        }
+        accepts
+    }
+}
 
 impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -101,19 +140,16 @@ impl RenderOnce for Button {
             ..
         } = self;
         // GPUI forgets this when the button disappears.
-        let place = window.use_keyed_state(id.clone(), cx, |_, _| Place::None);
+        let place = window.use_keyed_state(id.clone(), cx, |_, _| Place::default());
         let drawn = place.clone();
         let watch = canvas(
             move |bounds, _, cx| {
                 let now = cx.background_executor().now();
-                drawn.update(cx, |place, _| {
-                    if place.is_none_or(|(old, _)| old != bounds) {
-                        *place = Some((bounds, now));
-                    }
-                });
+                drawn.update(cx, |place, _| place.draw(bounds, now));
             },
             |_, _, _, _| {},
         );
+        let pressed = place.clone();
         let selector = id.clone();
         div()
             .id(id)
@@ -133,13 +169,15 @@ impl RenderOnce for Button {
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|style| style.bg(theme.tint))
             .focus_visible(|style| style.border_color(theme.signal))
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                let now = cx.background_executor().now();
+                pressed.update(cx, |place, _| place.press(event.click_count, now));
+            })
             .on_click(move |event, _: &mut Window, cx: &mut App| {
                 let now = cx.background_executor().now();
-                let is_settled = place
-                    .read(cx)
-                    .is_some_and(|(_, since)| now.duration_since(since) >= SETTLE);
-                // The second click of a double click belongs to the first one.
-                if event.is_keyboard() || (is_settled && event.click_count() == 1) {
+                if event.is_keyboard()
+                    || place.update(cx, |place, _| place.release(event.click_count(), now))
+                {
                     Cancels::global(cx).update(cx, |cancels, cx| action(cancels, &job, cx));
                 }
             })

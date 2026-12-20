@@ -30,7 +30,7 @@ The first three files must stay in the same folder.
 
 The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
-To cancel an active or waiting job, click the job and then click "Cancel Job". If the job is active, the window asks you first. The app does not wait for the end of the job, so you can continue to use the window. When the list moves, these buttons ignore the mouse for 0.7 seconds, so that you cannot cancel a wrong job.
+To cancel an active or waiting job, click the job and then click "Cancel Job". If the job is active, the window asks you first. The app does not wait for the end of the job, so you can continue to use the window. When the list moves, these buttons ignore the mouse for 0.7 seconds, so that you cannot cancel a wrong job. Each click in this time starts the 0.7 seconds again.
 
 The app also has an icon in the tray, which is the menu bar on macOS. Its menu shows the active job, the time that this job still needs, and the number of waiting jobs. If you close the window, the app continues to run. To open the window again, click "Open Window" in the menu of the icon. On macOS, you can also click the app in the Dock.
 

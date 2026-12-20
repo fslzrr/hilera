@@ -299,30 +299,35 @@ fn a_click_never_cancels_a_job_that_moved_under_the_mouse() {
     cx.simulate_click(first, Modifiers::default());
     assert!(was_canceled(cx, &two));
 
+    let show = |cx: &mut VisualTestContext, snapshot: &Snapshot| {
+        cx.update(|_, cx| {
+            Live::global(cx).update(cx, |live, cx| {
+                live.snapshot = Some(snapshot.clone());
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
     // The first job ends at once, so the second one moves up.
     snapshot.waiting.remove(0);
-    cx.update(|_, cx| {
-        Live::global(cx).update(cx, |live, cx| {
-            live.snapshot = Some(snapshot);
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
+    show(cx, &snapshot);
     let second = cx.debug_bounds("cancel-job-3").unwrap();
     assert!(second.contains(&first), "it is under the mouse now");
-    for _ in 0..2 {
-        cx.executor().advance_clock(Duration::from_millis(300));
+    // The third click comes more than 0.7 seconds after the move.
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(420));
         cx.simulate_click(first, Modifiers::default());
         assert!(!was_canceled(cx, &three));
     }
 
-    cx.executor().advance_clock(settled);
-    let mut click = |click_count| {
+    let press = |cx: &mut VisualTestContext, click_count| {
         cx.simulate_event(MouseDownEvent {
             position: first,
             click_count,
             ..Default::default()
-        });
+        })
+    };
+    let release = |cx: &mut VisualTestContext, click_count| {
         cx.simulate_event(MouseUpEvent {
             position: first,
             click_count,
@@ -330,8 +335,24 @@ fn a_click_never_cancels_a_job_that_moved_under_the_mouse() {
         });
         was_canceled(cx, &three)
     };
-    assert!(!click(2), "the end of a slow double click");
-    assert!(click(1));
+    cx.executor().advance_clock(Duration::from_millis(600));
+    press(cx, 1);
+    cx.executor().advance_clock(settled);
+    assert!(!release(cx, 1), "the press was too early");
+
+    cx.executor().advance_clock(settled);
+    press(cx, 2);
+    assert!(!release(cx, 2), "the end of a slow double click");
+
+    // Other jobs come and go, but the button stays at its place.
+    for id in 4..10 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        snapshot.waiting.truncate(1);
+        snapshot.waiting.push(job(id, "another"));
+        show(cx, &snapshot);
+    }
+    press(cx, 1);
+    assert!(release(cx, 1), "a busy queue does not block the button");
 }
 
 #[test]
