@@ -34,11 +34,11 @@ To cancel a waiting or active job, give its name or the process number of its `m
 cargo run -- cancel "<job>"
 ```
 
-The command returns when the job and all its child processes ended. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find jobs of the Perl tool, or a command that still runs after `kill -9` of its `mac-queue` process.
+The command returns when the job and its child processes ended. A process that fully detaches from the job, as a daemon does, continues to run. To find child processes in other process groups, the queue uses `ps`. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find jobs of the Perl tool, or a command that still runs after `kill -9` of its `mac-queue` process.
 
 The Rust version is different in these points:
 
-- Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job.
+- Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job. The queue does not read scripts: if the interpreter in the `#!` line is missing, the job fails only after the wait.
 - If a command still runs 60 seconds after a stop signal, the queue ends it by force. Child processes that still run after the command ends get 60 more seconds.
 - `cancel` cannot be the name of a job, unless `--low` comes before it.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.

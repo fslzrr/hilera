@@ -79,13 +79,13 @@ impl Job {
         record.started();
         let mut stopped = false;
         let code = match sys::start(self.command().env("MAC_QUEUE_HELD", "1"), &lock) {
-            Ok((mut child, group)) => {
+            Ok((mut child, mut group)) => {
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
                 let status;
-                (status, stopped) = until_ended(group, GRACE, &signals)?;
+                (status, stopped) = until_ended(&mut group, GRACE, &signals)?;
                 if stopped {
                     // The next job must have a free computer.
-                    finish(group, GRACE, &signals);
+                    finish(&mut group, GRACE, &signals);
                 }
                 sys::exit_code(status)
             }
@@ -147,7 +147,7 @@ impl Job {
 /// Waits until the command ends. It passes each stop on to the group. If the command still runs
 /// `grace` after the first stop, it ends the group by force. The result tells if a stop came.
 fn until_ended(
-    group: Group,
+    group: &mut Group,
     grace: Duration,
     signals: &Receiver<Signal>,
 ) -> io::Result<(ExitStatus, bool)> {
@@ -161,6 +161,7 @@ fn until_ended(
         match signal {
             Ok(Signal::Stop) => {
                 stopped.get_or_insert_with(Instant::now);
+                group.find_children();
                 group.stop();
             }
             Ok(Signal::Ended(status)) => return Ok((status?, stopped.is_some())),
@@ -173,12 +174,12 @@ fn until_ended(
     }
 }
 
-/// Waits until the whole group is gone. After `grace`, it ends the rest by force.
+/// Waits until all process groups of the job are gone. After `grace`, it ends the rest by force.
 ///
 /// On macOS, a child process that starts at the instant of the stop can miss the signal. It then
 /// runs until the end of `grace`. This does not repeat the signal, because a second TERM can cut
 /// off the clean-up of the other processes.
-fn finish(group: Group, grace: Duration, signals: &Receiver<Signal>) {
+fn finish(group: &mut Group, grace: Duration, signals: &Receiver<Signal>) {
     let began = Instant::now();
     while group.is_alive() {
         if began.elapsed() > grace {
@@ -275,20 +276,21 @@ mod tests {
 
     #[test]
     fn a_command_that_ignores_the_stop_ends_by_force() {
-        let (mut child, group) = start_stubborn();
+        let (mut child, mut group) = start_stubborn();
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Stop).unwrap();
         thread::spawn(move || sender.send(Signal::Ended(child.wait())));
-        let (status, stopped) = until_ended(group, Duration::from_millis(300), &signals).unwrap();
+        let (status, stopped) =
+            until_ended(&mut group, Duration::from_millis(300), &signals).unwrap();
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
     }
 
     #[test]
     fn finish_ends_a_group_that_ignores_the_stop() {
-        let (mut child, group) = start_stubborn();
+        let (mut child, mut group) = start_stubborn();
         group.stop();
         let (_sender, signals) = mpsc::channel();
-        finish(group, Duration::from_millis(300), &signals);
+        finish(&mut group, Duration::from_millis(300), &signals);
         assert_eq!(sys::exit_code(child.wait().unwrap()), 128 + 9);
     }
 }

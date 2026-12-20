@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     env,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -9,7 +10,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::Path,
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
     thread,
 };
@@ -18,7 +19,8 @@ use rustix::{
     fs::{Access, access},
     io::{Errno, FdFlags, fcntl_setfd},
     process::{
-        Pid, Signal, kill_process, kill_process_group, test_kill_process, test_kill_process_group,
+        Pid, Signal, getpgrp, kill_process, kill_process_group, test_kill_process,
+        test_kill_process_group,
     },
 };
 use signal_hook::{
@@ -35,24 +37,92 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
     Ok(())
 }
 
-/// A job with all its child processes.
-#[derive(Debug, Clone, Copy)]
-pub struct Group(Pid);
+/// A job with its child processes.
+#[derive(Debug)]
+pub struct Group {
+    command: Pid,
+    /// The process groups of the job that are not known to be gone. The first one is the group of
+    /// the command.
+    groups: Vec<Pid>,
+}
 
 impl Group {
+    /// Adds the child processes that moved to a process group of their own. Call this only while
+    /// the command runs: after that, the system does not tell whose children they were.
+    pub fn find_children(&mut self) {
+        // If "ps" is missing or fails, the stop still reaches the group of the command.
+        let Ok(out) = Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let table = String::from_utf8_lossy(&out.stdout);
+        let command = self.command.as_raw_pid();
+        let own = getpgrp().as_raw_pid();
+        for group in groups_below(&table, command) {
+            // A stop must never reach the group of this process.
+            if group > 1
+                && group != own
+                && let Some(group) = Pid::from_raw(group)
+                && !self.groups.contains(&group)
+            {
+                self.groups.push(group);
+            }
+        }
+    }
+
     /// Asks each process of the job to stop.
-    pub fn stop(self) {
-        let _ = kill_process_group(self.0, Signal::TERM);
+    pub fn stop(&self) {
+        self.send(Signal::TERM);
+        // A suspended process handles the stop only after it continues.
+        self.send(Signal::CONT);
     }
 
     /// Ends each process of the job. A process cannot refuse this.
-    pub fn kill(self) {
-        let _ = kill_process_group(self.0, Signal::KILL);
+    pub fn kill(&self) {
+        self.send(Signal::KILL);
     }
 
-    pub fn is_alive(self) -> bool {
-        test_kill_process_group(self.0).is_ok()
+    /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
+    /// system can give their numbers to other processes.
+    pub fn is_alive(&mut self) -> bool {
+        self.groups
+            .retain(|group| test_kill_process_group(*group).is_ok());
+        !self.groups.is_empty()
     }
+
+    fn send(&self, signal: Signal) {
+        for group in &self.groups {
+            let _ = kill_process_group(*group, signal);
+        }
+    }
+}
+
+/// The process groups of all child processes of `command`, also of the children of its children.
+/// Each line of `table` has the numbers of a process, its parent and its group.
+fn groups_below(table: &str, command: i32) -> BTreeSet<i32> {
+    let rows: Vec<[i32; 3]> = table
+        .lines()
+        .filter_map(|line| {
+            let numbers: Option<Vec<i32>> =
+                line.split_whitespace().map(|n| n.parse().ok()).collect();
+            numbers?.try_into().ok()
+        })
+        .collect();
+    let mut groups = BTreeSet::new();
+    let mut seen = BTreeSet::from([command]);
+    let mut open = vec![command];
+    while let Some(parent) = open.pop() {
+        for [pid, _, group] in rows.iter().filter(|row| row[1] == parent) {
+            if seen.insert(*pid) {
+                groups.insert(*group);
+                open.push(*pid);
+            }
+        }
+    }
+    groups
 }
 
 /// Starts a command in its own group. The command and its child processes keep `lock` open, so the
@@ -69,7 +139,11 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     // "posix_spawnp". On Linux, only "execvp" runs a script without a "#!" line in the shell.
     unsafe { command.pre_exec(|| Ok(())) };
     let child = command.spawn()?;
-    let group = Group(Pid::from_child(&child));
+    let command = Pid::from_child(&child);
+    let group = Group {
+        command,
+        groups: vec![command],
+    };
     Ok((child, group))
 }
 
@@ -106,10 +180,17 @@ fn can_run_file(path: &Path) -> io::Result<()> {
 
 /// Asks one process to stop. It is not an error if the process is already gone.
 pub fn stop(pid: i32) -> io::Result<()> {
-    match Pid::from_raw(pid).map(|pid| kill_process(pid, Signal::TERM)) {
-        Some(Err(error)) if error != Errno::SRCH => Err(error.into()),
-        _ => Ok(()),
+    let Some(pid) = Pid::from_raw(pid) else {
+        return Ok(());
+    };
+    // A suspended process, for example after Control-Z, handles the stop only after it continues.
+    for signal in [Signal::TERM, Signal::CONT] {
+        match kill_process(pid, signal) {
+            Err(error) if error != Errno::SRCH => return Err(error.into()),
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// Runs the command in place of this process. It returns only if the command cannot start.
@@ -134,4 +215,18 @@ pub fn process_exists(pid: i32) -> bool {
 /// Makes a new file readable for its owner only.
 pub fn only_for_owner(options: &mut OpenOptions) {
     options.mode(0o600);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_below_follows_children_of_children() {
+        let table = "    1     0     1\n   10     1    10\n   11    10    10\n\
+                        12    11    12\n   13    12    12\n   20     1    20\n";
+        assert_eq!(groups_below(table, 10), BTreeSet::from([10, 12]));
+        assert_eq!(groups_below(table, 20), BTreeSet::new());
+        assert_eq!(groups_below("no table", 10), BTreeSet::new());
+    }
 }

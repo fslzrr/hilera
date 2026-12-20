@@ -47,8 +47,11 @@ impl Queue {
         Ok(entries)
     }
 
-    /// Stops a job and waits until it ended, with all its child processes. It does nothing if the
-    /// job ended before.
+    /// Stops a job and waits until it ended, with its child processes. It does nothing if the job
+    /// ended before.
+    ///
+    /// It cannot find a process that left both the process group and the parent of the job, as a
+    /// daemon does.
     pub fn cancel(&self, entry: &Entry) -> io::Result<()> {
         // The entry can be old, for example in the app. Its process number can then belong to
         // another process.

@@ -95,7 +95,7 @@ impl Queue {
     }
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let began = Instant::now();
     while !done() {
         assert!(began.elapsed() < Duration::from_secs(20), "timeout: {what}");
@@ -251,6 +251,37 @@ fn cancel_stops_the_active_job_and_waits_for_its_child_processes() {
     let end = queue.events().pop().unwrap();
     assert_eq!((&end["code"], &end["stopped"]), (&143.into(), &1.into()));
     assert_eq!(code(job), Some(143));
+}
+
+#[test]
+fn cancel_stops_a_child_process_with_its_own_group() {
+    let queue = Queue::new();
+    let child = "setpgrp; $SIG{TERM} = sub { sleep 1; open F, '>cleaned'; exit }; \
+                 open F, '>child'; print F \"$$\\n\"; close F; sleep 1 while 1";
+    let job = queue.start(&["a job", "sh", "-c", "perl -e \"$0\" & wait", child]);
+    let child = queue.pid("child");
+    let out = queue.run(&["cancel", "a job"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(queue.path("cleaned").exists());
+    until_gone(child);
+    assert_eq!(code(job), Some(143));
+}
+
+#[test]
+fn cancel_stops_suspended_processes() {
+    let queue = Queue::new();
+    let began = Instant::now();
+    let active = queue.start(&["active", "sh", "-c", "echo $$ > child; exec sleep 60"]);
+    let child = queue.pid("child");
+    let waiting = queue.start_waiting(&["waiting", "true"], "waiting");
+    kill_process(child, Signal::STOP).unwrap();
+    for (name, job) in [("waiting", waiting), ("active", active)] {
+        send(&job, Signal::STOP);
+        let mut cancel = queue.start(&["cancel", name]);
+        until("the cancel ends", || cancel.try_wait().unwrap().is_some());
+        assert_eq!(code(job), Some(143), "{name}");
+    }
+    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 #[test]
