@@ -18,8 +18,9 @@ To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, bec
 - `mac-queue`: the queue (Perl).
 - `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `mac-queue-dashboard.html`: the live page.
+- `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
 
-The three files must stay in the same folder. They use only the Perl and Python that are on the Mac.
+The three files of the queue must stay in the same folder. They use only the Perl and Python that are on the Mac.
 
 ## Data and configuration
 
