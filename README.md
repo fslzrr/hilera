@@ -2,8 +2,6 @@
 
 `hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
 
-The old name of the tool is `mac-queue`. The old command, paths and variables still work, but only until all callers use the new name. Do not use them in new scripts. "Old name" has the list.
-
 ## Use
 
 ```sh
@@ -40,8 +38,6 @@ mv hilera.new hilera
 The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. A pull of the repository does not update `hilera`.
 
 To keep a way back, copy `hilera` to another name before you replace it. To go back, copy that file to `hilera.new` and run the `mv` command.
-
-A program from before FER-262 ignores the `HILERA_*` variables. If you use it for a test with only `HILERA_DIR`, the job goes into the real queue. Until you install the new version, and after you go back to an old one, set `MAC_QUEUE_DIR` too.
 
 ## Details
 
@@ -118,17 +114,8 @@ At the end of a job, the queue moves old events if the log has a job from more t
 
 To test a change without the real queue, set `HILERA_DIR` to an empty folder. The event log then goes into that folder too.
 
-## Old name
+## Callers
 
-Scripts and agents, for example in Reprise, can still use the old name. Do not remove these things before all callers are changed (FER-262):
-
-- `~/Development/mac-queue` is a link to `~/Development/hilera`, the main folder of the repository. Scripts call `~/Development/mac-queue/mac-queue`.
-- In this repository, `mac-queue`, `mac-queue-dashboard.py` and `mac-queue-dashboard.html` are links to the files with the new names.
-- `~/Development/reprise-docs/claude/tools` has links to these three links.
-- The program and the dashboard read `MAC_QUEUE_DIR`, `MAC_QUEUE_LOG`, `MAC_QUEUE_PORT` and `MAC_QUEUE_NO_BROWSER` if the variable with the new name is not set.
-- A job gets `HILERA_HELD` and `MAC_QUEUE_HELD`. If a command has one of them, `hilera` runs it immediately, because its job already has the place in the queue.
-- If you call `mac-queue`, the messages start with that name.
-
-The command `hilera` is also a link: `~/.local/bin/hilera` starts the program in `~/Development/hilera`.
+The command `hilera` is a link: `~/.local/bin/hilera` starts the program in `~/Development/hilera`. Scripts and agents, for example in Reprise, call this link.
 
 The scripts `check-before-push.sh`, `sim-run.sh` and `light-tests.sh` are specific to Reprise and stay in `~/Development/reprise-docs/claude/tools`.

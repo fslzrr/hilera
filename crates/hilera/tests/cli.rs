@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use hilera_core::HELD;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -32,15 +31,11 @@ impl Queue {
             .args(args)
             .current_dir(self.0.path())
             .env("HILERA_DIR", self.0.path())
+            .env_remove("HILERA_LOG")
+            // The tests themselves can run as a job of the real queue.
+            .env_remove("HILERA_HELD")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // The tests themselves can run as a job of the real queue.
-        for name in ["HILERA_LOG", "MAC_QUEUE_DIR", "MAC_QUEUE_LOG"] {
-            command.env_remove(name);
-        }
-        for name in HELD {
-            command.env_remove(name);
-        }
         command
     }
 
@@ -663,81 +658,23 @@ fn a_terminal_stop_reaches_the_job() {
 }
 
 #[test]
-fn the_old_name_works_through_links_and_keeps_its_messages() {
+fn the_program_works_through_a_link() {
+    // As on the Mac: a link in another folder starts the program in the main folder.
     let queue = Queue::new();
-    // As on the Mac: a link in another folder, to the old folder, which is a link to the new folder.
-    // Its file "mac-queue" is a link to the program.
-    let checkout = queue.path("hilera");
-    fs::create_dir(&checkout).unwrap();
-    symlink(env!("CARGO_BIN_EXE_hilera"), checkout.join("mac-queue")).unwrap();
-    symlink("hilera", queue.path("mac-queue")).unwrap();
-    let old = queue.path("mac-queue/mac-queue");
-    let folder = queue.path("tools");
-    fs::create_dir(&folder).unwrap();
-    let link = folder.join("mac-queue");
-    symlink(&old, &link).unwrap();
-
+    let link = queue.path("link");
+    symlink(env!("CARGO_BIN_EXE_hilera"), &link).unwrap();
     let run = |args: &[&str]| {
         let mut command = Command::new(&link);
-        command.args(args).env("HILERA_DIR", queue.0.path());
-        for name in ["HILERA_LOG", "MAC_QUEUE_LOG"].into_iter().chain(HELD) {
-            command.env_remove(name);
-        }
+        command
+            .args(args)
+            .env("HILERA_DIR", queue.0.path())
+            .env_remove("HILERA_LOG")
+            .env_remove("HILERA_HELD");
         stderr(&command.output().unwrap())
     };
     let text = run(&["a job", "true"]);
-    assert!(text.starts_with("mac-queue: \"a job\" starts"), "{text}");
-    assert!(run(&[]).starts_with("Use: mac-queue "));
-}
-
-#[test]
-fn a_call_with_only_the_old_variables_uses_its_own_queue() {
-    let queue = Queue::new();
-    let home = queue.path("home");
-    fs::create_dir(&home).unwrap();
-    let out = queue
-        .command(&["a job", "true"])
-        .env_remove("HILERA_DIR")
-        .env("MAC_QUEUE_DIR", queue.0.path())
-        .env("HOME", &home)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(queue.events().len(), 3);
-    assert_eq!(fs::read_dir(home).unwrap().count(), 0, "the default queue");
-}
-
-#[test]
-fn a_nested_call_works_between_versions_with_the_old_and_the_new_name() {
-    // A job has both names, so a nested call of another version also knows that it must not wait.
-    let queue = Queue::new();
-    let out = queue.run(&["a job", "sh", "-c", "echo $HILERA_HELD $MAC_QUEUE_HELD"]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "1 1\n");
-
-    // One name is enough. A job of the old version has only the old name.
-    let queue = Queue::new();
-    let blocker = queue.start_blocker();
-    let mut calls = HELD.map(|name| {
-        let call = queue.command(&["inner", "true"]).env(name, "1").spawn();
-        (name, call.unwrap())
-    });
-    let began = Instant::now();
-    let ended = calls.each_mut().map(|(name, call)| {
-        while call.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(10) {
-            sleep(Duration::from_millis(20));
-        }
-        (
-            *name,
-            call.try_wait().unwrap().and_then(|status| status.code()),
-        )
-    });
-    // The blocker ends before the test can fail, so that no process stays.
-    fs::write(queue.path("go"), "").unwrap();
-    assert_eq!(code(blocker), Some(0));
-    for (_, call) in calls {
-        code(call);
-    }
-    assert_eq!(ended, HELD.map(|name| (name, Some(0))), "a call waited");
+    assert!(text.starts_with("hilera: \"a job\" starts"), "{text}");
+    assert!(run(&[]).starts_with("Use: hilera "));
 }
 
 #[test]

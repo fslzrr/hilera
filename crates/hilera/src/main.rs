@@ -8,7 +8,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use hilera_core::{Entry, HELD, Job, Paths, Queue, reason, say, sys, tool_name};
+use hilera_core::{Entry, Job, Paths, Queue, reason, say, sys};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
@@ -39,10 +39,9 @@ fn main() -> ExitCode {
 }
 
 fn wrong_use() -> u8 {
-    let tool = tool_name();
     let _ = writeln!(
         io::stderr(),
-        "Use: {tool} [--low] \"<job>\" <command> [arguments]  |  {tool} status  |  {tool} cancel <job or process number>  |  {tool} dashboard"
+        "Use: hilera [--low] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard"
     );
     2
 }
@@ -59,8 +58,7 @@ fn job(args: Vec<OsString>) -> Option<Job> {
 }
 
 fn is_held() -> bool {
-    let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0");
-    HELD.into_iter().any(is_set)
+    env::var_os("HILERA_HELD").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 fn status(queue: &Queue) -> io::Result<()> {
