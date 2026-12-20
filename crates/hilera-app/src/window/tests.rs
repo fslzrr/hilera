@@ -404,6 +404,8 @@ fn the_copy_buttons_copy_the_exact_values() {
     assert_eq!(copy(cx, "copy-folder-job-2"), folder);
     assert_eq!(copy(cx, "copy-command-job-2"), waiting.shell_command);
     assert_eq!(copy(cx, "copy-folder-job-4"), folder, "a finished job");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("copied-folder-job-4").is_some());
     for button in [
         "copy-branch-job-3",
         "copy-branch-job-4",

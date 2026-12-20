@@ -222,7 +222,7 @@ impl JobView {
 }
 
 /// Words that bash or zsh do not read as a program at the start of a command. With quotes, they do.
-const KEYWORDS: [&str; 20] = [
+const KEYWORDS: [&str; 21] = [
     "case",
     "coproc",
     "do",
@@ -236,6 +236,7 @@ const KEYWORDS: [&str; 20] = [
     "foreach",
     "function",
     "if",
+    "in",
     "nocorrect",
     "repeat",
     "select",
@@ -323,6 +324,24 @@ pub(crate) mod tests {
         let output = String::from_utf8(output.stdout).unwrap();
         let read: Vec<_> = output.split_terminator('\0').collect();
         assert_eq!(read, hard, "{command}");
+    }
+
+    #[test]
+    fn a_shell_reads_a_keyword_as_a_program() {
+        let keywords = [
+            "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until",
+            "while", "{", "}", "!",
+        ];
+        for keyword in keywords {
+            let command = shell_command(&[keyword.to_string()]);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env("PATH", "/does/not/exist")
+                .output()
+                .unwrap();
+            // The shell looked for a program. A keyword gives a syntax error.
+            assert_eq!(output.status.code(), Some(127), "{command}: {output:?}");
+        }
     }
 
     #[test]
