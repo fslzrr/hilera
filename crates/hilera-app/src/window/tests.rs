@@ -25,6 +25,8 @@ pub(super) fn job(id: usize, name: &str) -> JobView {
         job_type: JobType::of(name, ""),
         folder: "~/Development/sample".into(),
         command: "bash tools/check-before-push.sh --all --with-a-long-option=value".into(),
+        full_folder: "/Users/sample/Development/sample".into(),
+        shell_command: "bash tools/check-before-push.sh --all --with-a-long-option=value".into(),
         branch: Some("feature/sample".into()),
         thread: Some(Thread {
             title: "Sample thread".into(),
@@ -252,17 +254,18 @@ fn the_keyboard_can_cancel_the_active_job() {
         }
         cx.update(|cx| Cancels::global(cx).read(cx).state(&job).cloned())
     };
-    // The first tab stop is the active job. Its details have the button.
-    for key in ["tab", "enter", "tab"] {
+    // The first tab stop is the active job. Its details have three copy buttons and then this one.
+    for key in ["tab", "enter", "tab", "tab", "tab", "tab"] {
         assert_eq!(press(&mut cx, key), None);
     }
     assert_eq!(press(&mut cx, "enter"), Some(State::Asks));
     // The button is gone, so the focus starts again at the window.
-    for key in ["tab", "tab"] {
+    for key in ["tab"; 5] {
         press(&mut cx, key);
     }
     assert_eq!(press(&mut cx, "enter"), None, "Keep Job");
-    for key in ["tab", "tab", "enter", "tab", "tab", "tab"] {
+    let tabs = ["tab"; 5];
+    for key in tabs.into_iter().chain(["enter"]).chain(["tab"; 6]) {
         press(&mut cx, key);
     }
     let state = press(&mut cx, "enter");
@@ -353,6 +356,105 @@ fn a_click_never_cancels_a_job_that_moved_under_the_mouse() {
     }
     press(cx, 1);
     assert!(release(cx, 1), "a busy queue does not block the button");
+}
+
+#[test]
+fn the_copy_buttons_copy_the_exact_values() {
+    let mut cx = TestAppContext::single();
+    let mut waiting = job(2, "two");
+    // It needs more than one line in the window.
+    let long = "--option=value ".repeat(40);
+    waiting.command = format!("sh -c echo a\necho b ~/x {long}");
+    waiting.shell_command = format!("sh -c 'echo a\necho b' /Users/sample/x {long}");
+    let mut no_branch = job(3, "three");
+    no_branch.branch = None;
+    let mut ended = finished(4, now() - 100.0, 50.0, 0);
+    ended.branch = None;
+    // For example a job that the log does not know.
+    let mut unknown = finished(5, now() - 200.0, 50.0, 0);
+    unknown.branch = None;
+    unknown.folder.clear();
+    unknown.full_folder.clear();
+    unknown.command.clear();
+    unknown.shell_command.clear();
+    let snapshot = Snapshot {
+        waiting: vec![waiting.clone(), no_branch],
+        finished: Arc::new(vec![ended, unknown]),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        Live::set(snapshot, cx);
+        start_cancels(cx);
+    });
+    let (view, cx) = cx.add_window_view(MainWindow::new);
+    cx.simulate_resize(size(px(1180.), px(860.)));
+    let ids = ["job-2", "job-3", "job-4", "job-5"];
+    view.update(cx, |this, cx| ids.map(|id| this.toggle(id, cx)));
+    cx.run_until_parked();
+
+    let copy = |cx: &mut VisualTestContext, button| {
+        let place = cx.debug_bounds(button).expect(button).center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.read_from_clipboard().unwrap().text().unwrap()
+    };
+    let button = cx.debug_bounds("copy-command-job-2").unwrap();
+    assert!(button.right() < px(1180.), "a long command leaves room");
+    let folder = "/Users/sample/Development/sample";
+    assert_eq!(copy(cx, "copy-branch-job-2"), "feature/sample");
+    assert_eq!(copy(cx, "copy-folder-job-2"), folder);
+    assert_eq!(copy(cx, "copy-command-job-2"), waiting.shell_command);
+    assert_eq!(copy(cx, "copy-folder-job-4"), folder, "a finished job");
+    for button in [
+        "copy-branch-job-3",
+        "copy-branch-job-4",
+        "copy-branch-job-5",
+        "copy-folder-job-5",
+        "copy-command-job-5",
+    ] {
+        assert_eq!(cx.debug_bounds(button), None, "{button} has no value");
+    }
+    let open = view.read_with(cx, |this, _| this.open.len());
+    assert_eq!(open, ids.len(), "a copy closes no job");
+}
+
+#[test]
+fn a_copy_button_shows_for_a_moment_that_it_copied() {
+    let mut cx = TestAppContext::single();
+    let snapshot = Snapshot {
+        waiting: vec![job(2, "two")],
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        Live::set(snapshot, cx);
+        start_cancels(cx);
+    });
+    let (view, cx) = cx.add_window_view(MainWindow::new);
+    view.update(cx, |this, cx| this.toggle("job-2", cx));
+    cx.run_until_parked();
+
+    let place = cx.debug_bounds("copy-folder-job-2").unwrap();
+    let click = |cx: &mut VisualTestContext| {
+        cx.simulate_click(place.center(), Modifiers::default());
+        cx.run_until_parked();
+    };
+    let wait = |cx: &mut VisualTestContext, milliseconds| {
+        let time = Duration::from_millis(milliseconds);
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    assert_eq!(cx.debug_bounds("copied-folder-job-2"), None);
+    click(cx);
+    let copied = cx.debug_bounds("copied-folder-job-2");
+    assert_eq!(copied, Some(place), "the button keeps its place and size");
+    assert_eq!(cx.debug_bounds("copied-command-job-2"), None);
+    wait(cx, 1500);
+    click(cx);
+    wait(cx, 1500);
+    let copied = cx.debug_bounds("copied-folder-job-2");
+    assert!(copied.is_some(), "the second click starts the time again");
+    wait(cx, 1000);
+    assert_eq!(cx.debug_bounds("copied-folder-job-2"), None);
+    assert!(cx.debug_bounds("copy-folder-job-2").is_some());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! A job as the dashboard shows it.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use regex_lite::Regex;
 
@@ -20,6 +20,11 @@ pub struct JobView {
     pub folder: String,
     /// The command with its arguments. The home folder is "~".
     pub command: String,
+    /// The folder with its full path, for the clipboard.
+    pub full_folder: String,
+    /// The command with the full paths, for the clipboard. Its arguments have quotes where a shell
+    /// needs them.
+    pub shell_command: String,
     /// The Git branch of the folder. The dashboard looks for it only for active and waiting jobs.
     pub branch: Option<String>,
     pub thread: Option<Thread>,
@@ -216,6 +221,24 @@ impl JobView {
     }
 }
 
+/// Joins the arguments, so that a shell reads the same arguments again.
+pub(super) fn shell_command(arguments: &[String]) -> String {
+    let words: Vec<_> = arguments.iter().map(|word| quoted(word)).collect();
+    words.join(" ")
+}
+
+fn quoted(word: &str) -> Cow<'_, str> {
+    // "=" can start an expansion in zsh, or an assignment, but not in an option.
+    let is_option = word.starts_with('-');
+    let is_plain =
+        |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c) || (c == '=' && is_option);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''")).into()
+    }
+}
+
 pub(super) fn thread_text(thread: Option<&Thread>) -> String {
     thread.map_or("Thread not known".into(), |thread| {
         format!("{} ({})", thread.title, thread.app)
@@ -235,6 +258,8 @@ pub(crate) mod tests {
             job_type: JobType::of(name, ""),
             folder: String::new(),
             command: String::new(),
+            full_folder: String::new(),
+            shell_command: String::new(),
             branch: None,
             thread: None,
             queued: 0.0,
@@ -242,6 +267,28 @@ pub(crate) mod tests {
             ended: None,
             expected: None,
         }
+    }
+
+    #[test]
+    fn a_shell_reads_the_same_arguments_again() {
+        let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let plain = words(&["sh", "/Users/a/run.sh", "--only=a,b"]);
+        assert_eq!(shell_command(&plain), "sh /Users/a/run.sh --only=a,b");
+        let script = words(&["sh", "-c", "echo a; b"]);
+        assert_eq!(shell_command(&script), "sh -c 'echo a; b'");
+
+        let hard = words(&[
+            "", "it's", "a  b", "$HOME", "~", "a\nb", "A=b", "é", r"\", "*",
+        ]);
+        let program = words(&["printf", "%s\\0"]);
+        let command = shell_command(&[program, hard.clone()].concat());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        let read: Vec<_> = output.split_terminator('\0').collect();
+        assert_eq!(read, hard, "{command}");
     }
 
     #[test]

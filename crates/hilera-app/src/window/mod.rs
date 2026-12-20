@@ -2,11 +2,13 @@
 //!
 //! - `queue`: the active job and the waiting jobs
 //! - `cancel`: the button that cancels a job
+//! - `copy`: the buttons that copy a fact of a job
 //! - `charts`: the load of the last 30 minutes and the jobs of the last 12 hours
 //! - `history`: the finished jobs of the last 7 days
 
 mod cancel;
 mod charts;
+mod copy;
 mod history;
 mod queue;
 #[cfg(test)]
@@ -26,6 +28,7 @@ use hilera_core::{
 use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{CloseWindow, cancel::Cancels, live::Live};
+use copy::copy_button;
 use theme::{Theme, icon};
 
 pub struct MainWindow {
@@ -291,14 +294,21 @@ fn tag(job: &JobView, theme: Theme) -> Div {
 fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -> Div {
     let waits = (job.started.is_none() && job.ended.is_none())
         .then(|| format!("since {}", time_of_day(job.queued)));
+    let branch = job.branch.clone().unwrap_or_default();
+    // The last value is the exact text for the clipboard. The window shows a shorter one.
     let facts = [
-        ("Job", job.name.clone()),
-        ("Thread", job.thread_text()),
-        ("Branch", job.branch.clone().unwrap_or_default()),
-        ("Folder", job.folder.clone()),
-        ("Command", job.command.clone()),
-        ("Waits", waits.unwrap_or_default()),
+        ("Job", job.name.clone(), None),
+        ("Thread", job.thread_text(), None),
+        ("Branch", branch.clone(), Some(branch)),
+        ("Folder", job.folder.clone(), Some(job.full_folder.clone())),
+        (
+            "Command",
+            job.command.clone(),
+            Some(job.shell_command.clone()),
+        ),
+        ("Waits", waits.unwrap_or_default(), None),
     ];
+    let extra = extra.map(|(name, text)| (name, text, None));
     let facts = facts.into_iter().chain(extra);
     div()
         .flex()
@@ -308,8 +318,8 @@ fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -
         .text_size(px(13.))
         .children(
             facts
-                .filter(|(_, text)| !text.is_empty())
-                .map(|(name, text)| {
+                .filter(|(_, text, _)| !text.is_empty())
+                .map(|(name, text, exact)| {
                     div()
                         .flex()
                         .gap_3()
@@ -322,7 +332,8 @@ fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -
                                 .child(name),
                         )
                         // GPUI cannot show a line end in some texts, and a command can have them.
-                        .child(div().flex_1().min_w_0().child(text.replace('\n', " ")))
+                        .child(div().min_w_0().child(text.replace('\n', " ")))
+                        .children(exact.map(|exact| copy_button(name, exact, job, theme)))
                 }),
         )
 }

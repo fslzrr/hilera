@@ -185,6 +185,8 @@ mod tests {
             job_type: JobType::Other,
             folder: String::new(),
             command: String::new(),
+            full_folder: String::new(),
+            shell_command: String::new(),
             branch: None,
             thread: None,
             queued: 0.0,
