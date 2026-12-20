@@ -69,8 +69,8 @@ impl Job {
             return Ok(STOPPED);
         }
 
-        // Who cancels this job waits for the end of this lock, so it stays until the last line.
-        let _active = queue.set_active(&self.name)?;
+        // Who cancels this job waits for the end of this lock.
+        let active = queue.set_active(&self.name)?;
         drop(ticket);
         say!(
             "\"{}\" starts after {} s",
@@ -103,6 +103,9 @@ impl Job {
         // A background process of the command can still have the lock file open. This unlocks it for
         // that process too. Only after "kill -9" of this process does the command keep the lock.
         lock.unlock()?;
+        drop(active);
+        // The next job and "cancel" do not wait for this. A problem with the log must never stop a job.
+        let _ = events::move_old(&queue.paths.log, events::now());
         Ok(code)
     }
 
