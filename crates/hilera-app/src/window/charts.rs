@@ -1,5 +1,7 @@
 //! The load of the last 30 minutes with the jobs that ran, and the jobs of the last 12 hours.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
     App, Bounds, Context, Div, FontWeight, Hsla, PathBuilder, Pixels, Point, TextAlign, TextRun,
     TransformationMatrix, Window, canvas, div, fill, point, prelude::*, px, quad, size,
@@ -10,6 +12,7 @@ use hilera_core::dashboard::{
 
 use super::{
     MainWindow, card, heading,
+    queue::one_line,
     theme::{CROSS, Theme, icon_data},
     time_of_day,
 };
@@ -21,6 +24,34 @@ const LEFT: f32 = 34.0;
 const BELOW: f32 = 52.0;
 /// Without a measurement for this time, the computer slept. The curve has a gap there.
 const GAP: f64 = 30.0;
+/// Many bars of the last 12 hours are very narrow. The mouse can be this far from a bar.
+const REACH: f32 = 4.0;
+
+/// The mouse over the bars of the last 12 hours.
+#[derive(Default)]
+pub(super) struct DayHover {
+    /// The place of the bars in the window, from the last time that they were drawn.
+    strip: Rc<Cell<Bounds<Pixels>>>,
+    /// The place of the mouse, from the left side of the window.
+    mouse: Option<Pixels>,
+}
+
+impl DayHover {
+    /// The job at the mouse. `from` is the time at the left side.
+    fn run<'a, 'b>(&self, runs: &'a [Run<'b>], from: f64) -> Option<&'a Run<'b>> {
+        let strip = self.strip.get();
+        let second = f64::from(f32::from(strip.size.width)) / HALF_DAY;
+        let mouse = f64::from(f32::from(self.mouse? - strip.left()));
+        let distance = |run: &Run| {
+            let (start, end) = ((run.start - from) * second, (run.end - from) * second);
+            (start - mouse).max(mouse - end).max(0.0)
+        };
+        let nearest = runs
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        (distance(nearest) <= f64::from(REACH)).then_some(nearest)
+    }
+}
 
 impl MainWindow {
     pub(super) fn load_card(
@@ -82,47 +113,90 @@ impl MainWindow {
     }
 }
 
-/// The card with one bar for each job of the last 12 hours.
-pub(super) fn day_card(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
-    let from = now - HALF_DAY;
-    let runs = snapshot.runs(from, now);
-    let busy: f64 = runs.iter().map(|run| run.end - run.start.max(from)).sum();
-    let jobs = if runs.len() == 1 { "job" } else { "jobs" };
-    let text = format!("{} {jobs}, busy {}", runs.len(), duration(busy));
-    let bars = bars(&runs);
-    let strip = canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            window.paint_quad(fill(bounds, theme.background).corner_radii(px(6.)));
-            for bar in &bars {
-                let place = |time: f64| ((time - from) / HALF_DAY).clamp(0.0, 1.0) as f32;
-                let width = bounds.size.width;
-                let length = (width * (place(bar.end) - place(bar.start))).max(px(2.));
-                let left = (width * place(bar.start)).min(width - px(2.));
-                let color = match bar {
-                    Bar {
-                        is_active: true, ..
-                    } => theme.signal,
-                    Bar { is_bad: true, .. } => theme.warning,
-                    _ => theme.idle,
-                };
-                let origin = bounds.origin + point(left, px(0.));
-                let bounds = Bounds::new(origin, size(length, bounds.size.height));
-                window.paint_quad(fill(bounds, color));
-            }
-        },
-    );
-    card(theme)
-        .flex_none()
-        .child(
+impl MainWindow {
+    /// The card with one bar for each job of the last 12 hours.
+    pub(super) fn day_card(
+        &self,
+        snapshot: &Snapshot,
+        now: f64,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let from = now - HALF_DAY;
+        let runs = snapshot.runs(from, now);
+        let busy: f64 = runs.iter().map(|run| run.end - run.start.max(from)).sum();
+        let jobs = if runs.len() == 1 { "job" } else { "jobs" };
+        let text = format!("{} {jobs}, busy {}", runs.len(), duration(busy));
+        let label = self.day.run(&runs, from).map(|run| {
+            let text = format!("{}: {}", run.job.name, duration(run.end - run.start));
             div()
-                .flex()
-                .justify_between()
-                .pb_2()
-                .child(heading("Last 12 hours"))
-                .child(div().text_size(px(13.)).text_color(theme.soft).child(text)),
-        )
-        .child(strip.w_full().h(px(32.)))
+                .absolute()
+                .bottom(px(38.))
+                .left_0()
+                .max_w_full()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.line)
+                .bg(theme.background)
+                .shadow_md()
+                .text_size(px(13.))
+                .child(one_line(&text))
+        });
+        let place = self.day.strip.clone();
+        let bars = bars(&runs);
+        let strip = canvas(
+            move |bounds, _, _| place.set(bounds),
+            move |bounds, (), window, _| {
+                window.paint_quad(fill(bounds, theme.background).corner_radii(px(6.)));
+                for bar in &bars {
+                    let place = |time: f64| ((time - from) / HALF_DAY).clamp(0.0, 1.0) as f32;
+                    let width = bounds.size.width;
+                    let length = (width * (place(bar.end) - place(bar.start))).max(px(2.));
+                    let left = (width * place(bar.start)).min(width - px(2.));
+                    let color = match bar {
+                        Bar {
+                            is_active: true, ..
+                        } => theme.signal,
+                        Bar { is_bad: true, .. } => theme.warning,
+                        _ => theme.idle,
+                    };
+                    let origin = bounds.origin + point(left, px(0.));
+                    let bounds = Bounds::new(origin, size(length, bounds.size.height));
+                    window.paint_quad(fill(bounds, color));
+                }
+            },
+        );
+        card(theme)
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .pb_2()
+                    .child(heading("Last 12 hours"))
+                    .child(div().text_size(px(13.)).text_color(theme.soft).child(text)),
+            )
+            .child(
+                div()
+                    .id("day")
+                    .relative()
+                    .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                        this.day.mouse = Some(event.position.x);
+                        cx.notify();
+                    }))
+                    .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
+                        if !is_over {
+                            this.day.mouse = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(strip.w_full().h(px(32.)))
+                    // The label covers the line above the bars.
+                    .children(label.map(gpui::deferred)),
+            )
+    }
 }
 
 /// A job in a chart.
@@ -380,6 +454,31 @@ mod tests {
         let points = points(&[(0.0, 1.0), (5.0, 1.0), (100.0, 1.0), (105.0, 1.0)]);
         let lengths: Vec<_> = parts(&points).map(<[_]>::len).collect();
         assert_eq!(lengths, [2, 2]);
+    }
+
+    #[test]
+    fn the_mouse_finds_the_job_of_a_narrow_bar() {
+        let jobs = ["wide", "narrow"].map(|name| super::super::tests::job(1, name));
+        let run = |n: usize, start: f64, end: f64| Run {
+            job: &jobs[n],
+            start,
+            end,
+            is_active: false,
+        };
+        // One point of the window is one minute.
+        let strip = Bounds::new(point(px(100.), px(0.)), size(px(720.), px(32.)));
+        let runs = [run(0, 0.0, 6000.0), run(1, 12000.0, 12001.0)];
+        let find = |mouse: f32| {
+            let hover = DayHover {
+                strip: Rc::new(Cell::new(strip)),
+                mouse: Some(px(mouse)),
+            };
+            hover.run(&runs, 0.0).map(|run| run.job.name.clone())
+        };
+        assert_eq!(find(150.).as_deref(), Some("wide"));
+        assert_eq!(find(297.).as_deref(), Some("narrow"));
+        assert_eq!(find(303.).as_deref(), Some("narrow"));
+        assert_eq!(find(250.), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use hilera_core::{
 
 use super::*;
 
-fn job(id: usize, name: &str) -> JobView {
+pub(super) fn job(id: usize, name: &str) -> JobView {
     JobView {
         id: format!("job-{id}"),
         pid: Some(100),

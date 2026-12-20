@@ -35,6 +35,7 @@ pub struct MainWindow {
     open: Rc<HashSet<String>>,
     /// The place of the mouse over the load chart, from the left side of the window.
     hover: Option<Pixels>,
+    day: charts::DayHover,
     history: ListState,
     /// The jobs in `history`.
     listed: Vec<String>,
@@ -68,6 +69,7 @@ impl MainWindow {
             font: desktop_font(cx),
             open: Rc::default(),
             hover: None,
+            day: Default::default(),
             history: ListState::new(0, ListAlignment::Top, px(200.)),
             listed: Vec::new(),
         };
@@ -178,7 +180,7 @@ impl Render for MainWindow {
                             .min_w_0()
                             .gap_3()
                             .child(self.load_card(&snapshot, now, theme, cx))
-                            .child(charts::day_card(&snapshot, now, theme)),
+                            .child(self.day_card(&snapshot, now, theme, cx)),
                     )
                     .child(self.queue_card(&snapshot, now, theme, cx)),
             )
