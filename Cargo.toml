@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The probe has its own lock file. The checks of the queue then do not build GPUI.
+exclude = ["probes"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+mac-queue-core = { path = "crates/mac-queue-core" }

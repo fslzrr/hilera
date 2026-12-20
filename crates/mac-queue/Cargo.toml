@@ -1,0 +1,10 @@
+# The one binary that the user installs. The app joins it later as an optional dependency behind a
+# Cargo feature. A build without that feature must not link GPUI, so that it starts on a server.
+[package]
+name = "mac-queue"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mac-queue-core.workspace = true

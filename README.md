@@ -18,9 +18,22 @@ To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, bec
 - `mac-queue`: the queue (Perl).
 - `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `mac-queue-dashboard.html`: the live page.
+- `crates/mac-queue`: the command-line tool in Rust. It has no queue yet, so it refuses each command.
+- `crates/mac-queue-core`: the Rust library that the command-line tool and the later app share.
 - `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
 
-The three files of the queue must stay in the same folder. They use only the Perl and Python that are on the Mac.
+The first three files are the queue that is in use. They must stay in the same folder. They use only the Perl and Python that are on the Mac.
+
+## Rust checks
+
+GitHub Actions runs these checks on macOS and Linux for each pull request and each push to `main`. To run them on your computer, use these commands in the main folder of the repository:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+```
 
 ## Data and configuration
 
