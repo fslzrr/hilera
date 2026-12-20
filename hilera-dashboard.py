@@ -7,20 +7,13 @@ The page is visible on this Mac only. The server stops 30 minutes after the last
 import collections, fcntl, glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-
-def setting(name):
-    """The variable HILERA_<name>. The old name MAC_QUEUE_<name> still works."""
-    return os.environ.get("HILERA_" + name) or os.environ.get("MAC_QUEUE_" + name)
-
-
 # The same places as in crates/hilera-core/src/paths.rs. "hilera dashboard" sets both variables.
 DATA = os.path.expanduser("~/Library/Application Support/hilera")
-DIR = setting("DIR") or os.path.join(DATA, "queue")
-LOG = setting("LOG") or os.path.join(setting("DIR") or DATA, "events.jsonl")
-PORT = int(setting("PORT") or "4177")
+DIR = os.environ.get("HILERA_DIR") or os.path.join(DATA, "queue")
+LOG = os.environ.get("HILERA_LOG") or os.path.join(os.environ.get("HILERA_DIR") or DATA, "events.jsonl")
+PORT = int(os.environ.get("HILERA_PORT") or "4177")
 T3_DB = os.path.expanduser("~/.t3/userdata/statev2.sqlite")
-# The links with the old names can be in another folder, so this follows them.
-HERE = os.path.dirname(os.path.realpath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
 IDLE = 30 * 60
 last_request = time.monotonic()
 cache = {}
@@ -307,7 +300,7 @@ def main():
         print(json.dumps(state(), indent=2))
         return
     url = "http://127.0.0.1:%d/" % PORT
-    show = not setting("NO_BROWSER")
+    show = not os.environ.get("HILERA_NO_BROWSER")
     try:
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
