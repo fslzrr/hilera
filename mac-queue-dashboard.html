@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Mac queue</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#F5F5F3,#0B0B0C);--surface:light-dark(#FFF,#18181A);--ink:light-dark(#111,#F2F2F0);--soft:light-dark(#6B6B6B,#9A9A9E);--line:light-dark(#DADAD6,#2C2C2F);--signal:light-dark(#C2410C,#FF6A2B);--tint:light-dark(#C2410C1A,#FF6A2B29);--warn:light-dark(#9A1450,#FF9EC0);--idle:light-dark(#CFCFCB,#48484C)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Inter,-apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:920px;margin:auto;padding:32px 20px 64px}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:36px 0 10px}
+.soft{color:var(--soft)}.small{font-size:13px}.warn{color:var(--warn)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
+#active{margin-top:20px}.top{display:flex;justify-content:space-between;gap:20px;align-items:flex-start}
+.name{font-size:24px;font-weight:700;line-height:1.2;overflow-wrap:anywhere}.clock{font-size:34px;font-weight:700;color:var(--signal);line-height:1;white-space:nowrap}
+.bar{height:6px;border-radius:3px;background:var(--tint);margin:16px 0 6px;overflow:hidden}.bar i{display:block;height:100%;background:var(--signal)}
+.steps{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.step{border:1px solid var(--line);border-radius:99px;padding:3px 12px;font-size:13px}.step.now{border-color:var(--signal);color:var(--signal);font-weight:600}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:16px 0 0;font-size:14px}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+code{font:12.5px ui-monospace,Menlo,monospace}
+.row{display:grid;grid-template-columns:28px 1fr auto;gap:12px;padding:14px 0;border-top:1px solid var(--line)}.row:first-child{border:0;padding-top:0}.row:last-child{padding-bottom:0}
+.row b{overflow-wrap:anywhere}.num{font-size:20px;font-weight:700;color:var(--soft)}.right{text-align:right;white-space:nowrap}
+#strip{position:relative;height:44px;border-radius:8px;background:var(--bg);overflow:hidden}#strip i{position:absolute;top:0;bottom:0;background:var(--idle);min-width:2px}#strip i.bad{background:var(--warn)}#strip i.now{background:var(--signal)}
+.axis{display:flex;justify-content:space-between;margin-top:6px}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--soft);font-weight:500;font-size:13px}th,td{padding:8px 14px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border:0}td.n{white-space:nowrap}
+</style></head><body><main>
+<header><h1>Mac queue</h1><div id="mac" class="soft small">Loading…</div></header>
+<div id="outside"></div>
+<section id="active" class="card"></section>
+<h2 id="wh">Next in the queue</h2><section id="waiting" class="card"></section>
+<h2>Last 12 hours</h2><section class="card"><div id="strip"></div><div class="axis soft small"><span>12 h ago</span><span id="sum"></span><span>now</span></div></section>
+<h2>Finished jobs, last 7 days</h2><section id="history" class="card scroll"></section>
+</main><script>
+const $=id=>document.getElementById(id);
+function el(tag,cls,...kids){const e=document.createElement(tag);if(cls)e.className=cls;e.append(...kids.filter(k=>k!=null&&k!==''));return e}
+const dur=s=>{s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h} h ${m} min`:m?`${m} min`:`${s} s`};
+const clock=s=>{s=Math.max(0,Math.floor(s));const p=n=>String(n).padStart(2,'0');const h=Math.floor(s/3600);return (h?h+':'+p(Math.floor(s%3600/60)):Math.floor(s/60))+':'+p(s%60)};
+const at=t=>new Date(t*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'});
+const who=j=>j.thread?`${j.thread.title} (${j.thread.app})`:'Thread not known';
+const result=j=>!j.ended?['Lost: killed or Mac restarted',1]:!j.started?['Cancelled before start',0]:j.stopped?['Stopped',0]:j.code===0?['Passed',0]:[`Failed (exit ${j.code})`,1];
+let s=null,skew=0;
+function details(j){const d=el('dl');const add=(k,v)=>v&&d.append(el('dt','',k),el('dd','',v));
+ add('Thread',who(j));add('Branch',j.branch);add('Folder',j.folder);add('Command',j.command&&el('code','',j.command));return d}
+function draw(){const now=Date.now()/1000+skew,a=s.active;
+ $('mac').textContent=`Mac load ${s.load.toFixed(1)} on ${s.cores} cores`;
+ $('outside').replaceChildren(...s.outside.map(o=>el('p','warn',`Outside the queue: xcodebuild (process ${o.pid}) runs at the same time. ${o.thread?who(o):o.folder}`)));
+ const A=$('active');
+ if(!a)A.replaceChildren(el('div','name','The Mac is free'),el('div','soft','No job is running.'));
+ else{const t=now-a.started,k=[el('div','top',el('div','',el('div','soft small','Running now'),el('div','name',a.name)),el('div','clock',clock(t)))];
+  if(a.usual){const i=el('i');i.style.width=Math.min(100,t/a.usual*100)+'%';k.push(el('div','bar',i),el('div','soft small',t<a.usual?`About ${dur(a.usual-t)} left. Jobs of this kind usually take ${dur(a.usual)}.`:`Longer than usual. Jobs of this kind usually take ${dur(a.usual)}.`))}
+  if(a.steps.length)k.push(el('div','steps',...a.steps.map((p,i)=>{const l=i===a.steps.length-1;return el('span','step'+(l?' now':''),`${p.name} ${l?clock(now-p.since):dur(a.steps[i+1].since-p.since)}`)})));
+  const d=details(a);d.append(el('dt','','Uses'),el('dd','',`${a.cpu}% CPU (100% is one core), ${(a.memory/1e9).toFixed(1)} GB memory, without simulators`));k.push(d);A.replaceChildren(...k)}
+ $('wh').textContent=`Next in the queue (${s.waiting.length})`;
+ $('waiting').replaceChildren(...(s.waiting.length?s.waiting.map((j,i)=>el('div','row',el('div','num',i+1),el('div','',el('b','',j.name),j.low?el('span','soft small','  low priority'):'',details(j)),el('div','right soft small',`waits ${dur(now-j.queued)}`))):[el('span','soft','No job is waiting.')]));
+ const from=now-43200,bars=[];let busy=0,n=0;
+ for(const j of [...s.history,...(a?[a]:[])]){if(!j.started||(!j.ended&&j!==a))continue;const e=j.ended||now;if(e<from)continue;const b=Math.max(from,j.started);busy+=e-b;n++;
+  const i=el('i',j===a?'now':result(j)[1]?'bad':'');i.style.left=`min(${(b-from)/432}%, 100% - 2px)`;i.style.width=(e-b)/432+'%';i.title=`${j.name}: ${dur(e-j.started)}`;bars.push(i)}
+ $('strip').replaceChildren(...bars);$('sum').textContent=`${n} ${n===1?'job':'jobs'}, busy ${dur(busy)}`;
+ const rows=s.history.map(j=>{const [r,bad]=result(j);return el('tr','',el('td','',el('b','',j.name),el('div','soft small',who(j))),el('td','n'+(bad?' warn':''),r),el('td','n',j.started?dur(j.started-j.queued):'–'),el('td','n',j.started&&j.ended?dur(j.ended-j.started):'–'),el('td','n soft',at(j.ended||j.queued)))});
+ $('history').replaceChildren(rows.length?el('table','',el('tr','',...['Job and thread','Result','Waited','Ran','Finished'].map(h=>el('th','',h))),...rows):el('span','soft','No finished job yet. The record starts with the first job after this tool was installed.'))}
+async function load(){try{s=await(await fetch('/state')).json();skew=s.now-Date.now()/1000;draw()}catch(e){$('mac').replaceChildren(el('span','warn','Not connected. Run: mac-queue dashboard'))}setTimeout(load,2000)}
+load();
+</script></body></html>
