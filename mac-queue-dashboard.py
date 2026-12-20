@@ -7,7 +7,7 @@ The page is visible on this Mac only. The server stops 30 minutes after the last
 import collections, fcntl, glob, json, os, re, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# The same places as in crates/mac-queue-core/src/paths.rs. "mac-queue dashboard" sets both variables.
+# The same places as in crates/hilera-core/src/paths.rs. "mac-queue dashboard" sets both variables.
 DATA = os.path.expanduser("~/Library/Application Support/hilera")
 DIR = os.environ.get("MAC_QUEUE_DIR") or os.path.join(DATA, "queue")
 LOG = os.environ.get("MAC_QUEUE_LOG") or os.path.join(os.environ.get("MAC_QUEUE_DIR") or DATA, "events.jsonl")
