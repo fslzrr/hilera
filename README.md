@@ -61,7 +61,7 @@ The default paths contain "reprise" because the queue started in that project. I
 
 At the end of a job, the Rust version moves old events if the log has a job from more than 14 days ago. This is about one time per week:
 
-- The old log file gets a name with a number, for example `reprise-mac-queue.1.jsonl`, in the same folder. The highest number is the newest file. You can delete these files.
+- The old log file gets a name with a number, for example `reprise-mac-queue.1.jsonl`, in the same folder. You can delete these files. To find the newest file, use the modification date and not the number, because a move can use the number of a deleted file again.
 - The new log file has all jobs of the last 7 days and each job that still waits or runs. The old file has these jobs too. If you read both files, use the `id` to ignore the second copy.
 - The dashboard still shows the history of the last 7 days. The usual run times come only from the jobs in the log.
 

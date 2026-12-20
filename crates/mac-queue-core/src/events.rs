@@ -76,8 +76,12 @@ pub fn write(log: &Path, mut event: Value) {
 /// one step. A process that opened the old file before that step still writes into a file that
 /// stays. This function copies such late lines to the new log.
 pub(crate) fn move_old(log: &Path, now: f64) -> io::Result<Option<PathBuf>> {
+    // This comes before the open, because the open of a named pipe can wait forever.
+    if !fs::metadata(log)?.is_file() {
+        return Ok(None);
+    }
     let mut old = File::open(log)?;
-    if !old.metadata()?.is_file() || !starts_before(&old, now - MOVE)? {
+    if !starts_before(&old, now - MOVE)? {
         return Ok(None);
     }
     // If the log is a link, the move must not replace the link.
@@ -173,7 +177,9 @@ pub(crate) fn pid(fields: &Value) -> Option<i32> {
     fields["pid"].as_i64()?.try_into().ok()
 }
 
-/// Gives the log a second name with the first free number. The highest number is the newest file.
+/// Gives the log a second name with the first free number. The number does not give the order of the
+/// files, because the user can delete some of them. The modification date does: it is the time of the
+/// last event, and a new name does not change it.
 fn link_archive(log: &Path) -> io::Result<PathBuf> {
     let mut number = 1;
     loop {
@@ -273,6 +279,40 @@ mod tests {
         assert!(move_old(&path, NOW).unwrap().is_none());
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_modification_date_gives_the_order_of_the_old_files() {
+        let (dir, path) = log("");
+        let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        let move_next = || {
+            fs::write(&path, line("queued", "old", 15.0)).unwrap();
+            let written = modified(&path);
+            // The move ends more than a second later, so its own time is clearly different.
+            let archive = move_old(&path, NOW).unwrap().unwrap();
+            assert_eq!(modified(&archive), written);
+            archive
+        };
+        let first = move_next();
+        let second = move_next();
+        fs::remove_file(&first).unwrap();
+        let third = move_next();
+        assert_eq!(third, first, "the free number is in use again");
+        assert!(modified(&third) > modified(&second));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_as_the_log_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (sender, result) = std::sync::mpsc::channel();
+        thread::spawn(move || sender.send(move_old(&pipe, NOW).unwrap()));
+        let moved = result.recv_timeout(Duration::from_secs(10));
+        assert_eq!(moved.expect("the move does not wait"), None);
     }
 
     #[cfg(unix)]
