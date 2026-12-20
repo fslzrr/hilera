@@ -1,8 +1,8 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io,
     os::unix::{
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, ExitStatus},
@@ -92,4 +92,11 @@ pub fn process_exists(pid: i32) -> bool {
 /// Makes a new file readable for its owner only.
 pub fn only_for_owner(options: &mut OpenOptions) {
     options.mode(0o600);
+}
+
+/// The identity of a file. It stays the same if the file gets another name.
+pub type FileId = (u64, u64);
+
+pub fn file_id(metadata: &Metadata) -> FileId {
+    (metadata.dev(), metadata.ino())
 }

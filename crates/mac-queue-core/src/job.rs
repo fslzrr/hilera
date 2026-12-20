@@ -104,6 +104,8 @@ impl Job {
         // A background process of the command can still have the lock file open. This unlocks it for
         // that process too. Only after "kill -9" of this process does the command keep the lock.
         lock.unlock()?;
+        // The next job does not wait for this. A problem with the log must never stop a job.
+        let _ = events::move_old(&queue.paths.log, events::now());
         Ok(code)
     }
 
