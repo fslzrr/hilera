@@ -1,21 +1,414 @@
-//! These tests start the real binary.
+//! These tests start the real binary. Each test has its own queue folder.
+#![cfg(unix)]
 
-use std::process::Command;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+use serde_json::Value;
+use tempfile::TempDir;
+
+struct Queue(TempDir);
+
+impl Queue {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mac-queue"));
+        command
+            .args(args)
+            .current_dir(self.0.path())
+            .env("MAC_QUEUE_DIR", self.0.path())
+            .env_remove("MAC_QUEUE_LOG")
+            // The tests themselves can run as a job of the real queue.
+            .env_remove("MAC_QUEUE_HELD")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn start(&self, args: &[&str]) -> Child {
+        self.command(args).spawn().unwrap()
+    }
+
+    /// Starts a job and waits until the status shows it as waiting.
+    fn start_waiting(&self, args: &[&str], name: &str) -> Child {
+        let child = self.start(args);
+        until("the job waits", || {
+            let status = self.status();
+            status
+                .lines()
+                .any(|line| line.starts_with("waiting") && line.ends_with(name))
+        });
+        child
+    }
+
+    /// Starts a job that runs until the file "go" exists.
+    fn start_blocker(&self) -> Child {
+        let child = self.start(&[
+            "blocker",
+            "sh",
+            "-c",
+            "touch running; until [ -e go ]; do sleep 0.05; done",
+        ]);
+        self.until_file("running");
+        child
+    }
+
+    fn until_file(&self, name: &str) {
+        until(name, || self.path(name).exists());
+    }
+
+    /// Reads a process number that a job wrote.
+    fn pid(&self, name: &str) -> Pid {
+        let read = || fs::read_to_string(self.path(name)).unwrap_or_default();
+        until(name, || read().ends_with('\n'));
+        Pid::from_raw(read().trim().parse().unwrap()).unwrap()
+    }
+
+    fn status(&self) -> String {
+        String::from_utf8(self.run(&["status"]).stdout).unwrap()
+    }
+
+    fn events(&self) -> Vec<Value> {
+        fs::read_to_string(self.path("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(20), "timeout: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn is_gone(pid: Pid) -> bool {
+    test_kill_process(pid).is_err()
+}
+
+/// A process that ended keeps its number until the system collects it.
+fn until_gone(pid: Pid) {
+    until("the process is gone", || is_gone(pid));
+}
+
+fn send(child: &Child, signal: Signal) {
+    kill_process(Pid::from_child(child), signal).unwrap();
+}
+
+fn code(mut child: Child) -> Option<i32> {
+    child.wait().unwrap().code()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
 
 #[test]
-fn refuses_a_job_and_shows_the_paths() {
-    let out = Command::new(env!("CARGO_BIN_EXE_mac-queue"))
-        .args(["FER-1 test", "echo", "the job ran"])
-        .env("MAC_QUEUE_DIR", "/nowhere/queue")
-        .env_remove("MAC_QUEUE_LOG")
-        .output()
-        .expect("the binary starts");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty(), "the job must not run");
-    let message = String::from_utf8_lossy(&out.stderr);
-    assert!(message.contains("folder: /nowhere/queue\n"), "{message}");
-    assert!(
-        message.contains("log: /nowhere/queue/events.jsonl\n"),
-        "{message}"
+fn jobs_run_in_order_and_low_jobs_run_last() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    // Each job fails if another job runs at the same time.
+    let script = "mkdir busy || exit 9; echo $0 >> order; sleep 0.1; rmdir busy";
+    let jobs = [
+        queue.start_waiting(&["--low", "low 1", "sh", "-c", script, "low1"], "low 1"),
+        queue.start_waiting(&["normal 1", "sh", "-c", script, "normal1"], "normal 1"),
+        queue.start_waiting(&["--low", "low 2", "sh", "-c", script, "low2"], "low 2"),
+        queue.start_waiting(&["normal 2", "sh", "-c", script, "normal2"], "normal 2"),
+    ];
+    assert_eq!(
+        queue.status(),
+        "active: blocker (0 min)\nwaiting 1: normal 1\nwaiting 2: normal 2\n\
+         waiting 3: low 1\nwaiting 4: low 2\n"
     );
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    for job in jobs {
+        assert_eq!(code(job), Some(0));
+    }
+    assert_eq!(
+        fs::read_to_string(queue.path("order")).unwrap(),
+        "normal1\nnormal2\nlow1\nlow2\n"
+    );
+    assert_eq!(queue.status(), "active: nothing\n");
+}
+
+#[test]
+fn exit_codes_and_messages() {
+    let queue = Queue::new();
+    let out = queue.run(&["a job", "sh", "-c", "echo out; exit 7"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.stdout, b"out\n");
+    // The times can be higher on a slow computer.
+    let times = |text: String| text.replace(|c: char| c.is_ascii_digit(), "");
+    assert_eq!(
+        times(stderr(&out)),
+        "mac-queue: \"a job\" starts after  s\nmac-queue: \"a job\" ends after  s\n"
+    );
+
+    let out = queue.run(&["a job", "sh", "-c", "kill -KILL $$"]);
+    assert_eq!(out.status.code(), Some(128 + 9));
+
+    let out = queue.run(&["a job", "no-such-command"]);
+    assert_eq!(out.status.code(), Some(127));
+    assert!(
+        stderr(&out)
+            .contains("\nmac-queue: cannot run no-such-command: No such file or directory\n"),
+        "{}",
+        stderr(&out)
+    );
+
+    for args in [&[][..], &["a job"], &["--low", "a job"]] {
+        let out = queue.run(args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).starts_with("Use: mac-queue"));
+    }
+}
+
+#[test]
+fn a_script_without_a_first_line_runs_in_the_shell() {
+    let queue = Queue::new();
+    let script = queue.path("script");
+    fs::write(&script, "exit 5\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = queue.run(&["a job", script.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+}
+
+#[test]
+fn a_caller_that_ignores_chld_gets_the_exit_code() {
+    let queue = Queue::new();
+    let queue_command = queue.command(&["a job", "sh", "-c", "exit 3"]);
+    let mut command = Command::new("perl");
+    command
+        .args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV"])
+        .arg(queue_command.get_program())
+        .args(queue_command.get_args())
+        .env("MAC_QUEUE_DIR", queue.0.path())
+        .env_remove("MAC_QUEUE_LOG")
+        .env_remove("MAC_QUEUE_HELD");
+    assert_eq!(command.output().unwrap().status.code(), Some(3));
+}
+
+#[test]
+fn events_have_the_format_of_the_perl_tool() {
+    let queue = Queue::new();
+    let out = queue
+        .command(&["--low", "a job", "sh", "-c", "exit 3"])
+        .env("T3CODE_THREAD_ID", "t1")
+        .env("CLAUDE_CODE_SESSION_ID", "s1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+
+    let mut events = queue.events();
+    let cwd = queue.0.path().canonicalize().unwrap();
+    let id = events[0]["id"].as_str().unwrap().to_string();
+    let pid = events[0]["pid"].as_u64().unwrap();
+    assert!(
+        id.starts_with("1-") && id.ends_with(&format!("-{pid}")),
+        "{id}"
+    );
+    for event in &mut events {
+        let time = event.as_object_mut().unwrap().remove("t").unwrap();
+        assert!(time.as_f64().unwrap() > 1.7e9);
+    }
+    assert_eq!(
+        events,
+        [
+            serde_json::json!({
+                "event": "queued", "id": id, "pid": pid, "name": "a job", "low": 1, "cwd": cwd,
+                "command": ["sh", "-c", "exit 3"], "thread": "t1", "session": "s1",
+            }),
+            serde_json::json!({"event": "started", "id": id}),
+            serde_json::json!({"event": "ended", "id": id, "code": 3, "stopped": 0}),
+        ]
+    );
+}
+
+#[test]
+fn a_problem_with_the_log_does_not_stop_a_job() {
+    let queue = Queue::new();
+    let out = queue
+        .command(&["a job", "sh", "-c", "exit 4"])
+        .env("MAC_QUEUE_LOG", "/no/such/folder/log")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+}
+
+#[test]
+fn a_nested_call_does_not_wait() {
+    let queue = Queue::new();
+    let inner = env!("CARGO_BIN_EXE_mac-queue");
+    let out = queue.run(&["outer", inner, "--low", "inner", "sh", "-c", "exit 6"]);
+    assert_eq!(out.status.code(), Some(6));
+    assert!(!stderr(&out).contains("inner"), "{}", stderr(&out));
+    assert_eq!(queue.events().len(), 3, "only the outer job has events");
+
+    let out = queue.run(&["outer", inner, "inner", "no-such-command"]);
+    assert_eq!(out.status.code(), Some(127));
+}
+
+#[test]
+fn a_stop_ends_the_job_with_its_child_processes() {
+    for signal in [Signal::TERM, Signal::INT, Signal::HUP] {
+        let queue = Queue::new();
+        let job = queue.start(&["a job", "sh", "-c", "sleep 60 & echo $! > child; wait"]);
+        let child = queue.pid("child");
+        send(&job, signal);
+        // The job gets TERM for each stop signal.
+        assert_eq!(code(job), Some(143));
+        until_gone(child);
+        assert_eq!(queue.status(), "active: nothing\n");
+        let end = queue.events().pop().unwrap();
+        assert_eq!((&end["code"], &end["stopped"]), (&143.into(), &1.into()));
+    }
+}
+
+#[test]
+fn a_stop_waits_for_a_slow_child_process() {
+    let queue = Queue::new();
+    let script = "(trap 'sleep 1; touch cleaned; exit' TERM; echo > ready; \
+                  while :; do sleep 0.1; done) & wait";
+    let job = queue.start(&["a job", "sh", "-c", script]);
+    queue.until_file("ready");
+    send(&job, Signal::TERM);
+    assert_eq!(code(job), Some(143));
+    assert!(queue.path("cleaned").exists());
+}
+
+#[test]
+fn a_stop_removes_a_waiting_job() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let job = queue.start_waiting(&["a job", "touch", "ran"], "a job");
+    send(&job, Signal::TERM);
+    assert_eq!(code(job), Some(143));
+    assert_eq!(queue.status(), "active: blocker (0 min)\n");
+    let end = queue.events().pop().unwrap();
+    assert_eq!(
+        (&end["event"], &end["stopped"]),
+        (&"ended".into(), &1.into())
+    );
+
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    assert!(!queue.path("ran").exists());
+}
+
+#[test]
+fn a_stop_at_the_start_of_a_job_does_not_get_lost() {
+    // The stop comes at a different moment around the start each time.
+    for step in 0..40 {
+        let queue = Queue::new();
+        let began = Instant::now();
+        let job = queue.start(&["a job", "sleep", "30"]);
+        until("the ticket or the start", || {
+            queue.path("events.jsonl").exists()
+        });
+        sleep(Duration::from_micros(step * 250));
+        send(&job, Signal::TERM);
+        assert_eq!(code(job), Some(143), "step {step}");
+        assert!(began.elapsed() < Duration::from_secs(15), "step {step}");
+    }
+}
+
+#[test]
+fn a_killed_waiting_job_does_not_block_the_queue() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let mut job = queue.start_waiting(&["killed", "true"], "killed");
+    job.kill().unwrap();
+    job.wait().unwrap();
+    assert_eq!(queue.status(), "active: blocker (0 min)\n");
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+}
+
+#[test]
+fn a_ticket_with_the_number_of_another_process_does_not_block_the_queue() {
+    let queue = Queue::new();
+    // This test process is alive, but it is not a queue.
+    let ticket = format!("0-1000000000.000000-{}", std::process::id());
+    fs::write(queue.path(&ticket), "old\n").unwrap();
+    assert_eq!(queue.status(), "active: nothing\n");
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    assert!(queue.path(&ticket).exists(), "it can be a Perl ticket");
+}
+
+#[test]
+fn after_a_killed_queue_the_next_job_waits_for_the_old_command() {
+    let queue = Queue::new();
+    let mut killed = queue.start(&[
+        "killed",
+        "sh",
+        "-c",
+        "echo $$ > command; until [ -e go ]; do sleep 0.05; done; touch finished",
+    ]);
+    let command = queue.pid("command");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+
+    let next = queue.start_waiting(&["next", "test", "-e", "finished"], "next");
+    sleep(Duration::from_secs(1));
+    assert_eq!(queue.status(), "active: killed (0 min)\nwaiting 1: next\n");
+    assert!(!is_gone(command));
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(next), Some(0), "the old command ended first");
+    assert_eq!(queue.status(), "active: nothing\n");
+}
+
+#[test]
+fn a_background_process_of_a_finished_job_does_not_block_the_queue() {
+    let queue = Queue::new();
+    let script = "sleep 60 > /dev/null 2>&1 & echo $! > child";
+    assert_eq!(
+        queue.run(&["a job", "sh", "-c", script]).status.code(),
+        Some(0)
+    );
+    let child = queue.pid("child");
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    assert!(
+        !is_gone(child),
+        "the process still runs, as with the Perl tool"
+    );
+    kill_process(child, Signal::KILL).unwrap();
+}
+
+#[test]
+fn a_terminal_stop_reaches_the_job() {
+    use std::os::unix::process::CommandExt;
+    // Control-C goes to the group of the queue. The job has its own group.
+    let queue = Queue::new();
+    let job = queue
+        .command(&["a job", "sh", "-c", "echo $$ > child; exec sleep 60"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let child = queue.pid("child");
+    kill_process_group(Pid::from_child(&job), Signal::INT).unwrap();
+    assert_eq!(code(job), Some(143));
+    until_gone(child);
 }

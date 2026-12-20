@@ -11,18 +11,31 @@ mac-queue status                    # shows the active job and the waiting jobs
 mac-queue dashboard                 # opens http://127.0.0.1:4177/
 ```
 
-To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, because the command then continues to run outside the queue.
+To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, because the command then continues to run.
 
 ## Files
 
 - `mac-queue`: the queue (Perl).
 - `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
 - `mac-queue-dashboard.html`: the live page.
-- `crates/mac-queue`: the command-line tool in Rust. It has no queue yet, so it refuses each command.
+- `crates/mac-queue`: the command-line tool in Rust. It has the same commands, messages and exit codes as the Perl tool, but it is not in use yet.
 - `crates/mac-queue-core`: the Rust library that the command-line tool and the later app share.
 - `probes/gpui-tray`: a small test app (Rust) with a GPUI window and a tray icon. The queue does not use it.
 
 The first three files are the queue that is in use. They must stay in the same folder. They use only the Perl and Python that are on the Mac.
+
+## Rust version
+
+To try the Rust version, set `MAC_QUEUE_DIR` to an empty folder and start `cargo run -- "<job>" <command>`. Both versions use the same files. If they share a folder, one job still runs at a time, but the order between the two versions is not kept.
+
+The Rust version is different in these points:
+
+- A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
+- A stop signal at the start of a job does not get lost.
+- After `kill -9` of the active `mac-queue` process, the next job waits until the old command and its child processes end. To find these processes, use `lsof /tmp/reprise-mac-queue/lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
+- The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
+
+The code that differs per operating system is in `crates/mac-queue-core/src/sys`.
 
 ## Rust checks
 
@@ -32,7 +45,7 @@ GitHub Actions runs these checks on macOS and Linux for each pull request and ea
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked
-cargo test --workspace --locked
+cargo test --workspace --locked --no-fail-fast
 ```
 
 ## Data and configuration
