@@ -749,3 +749,17 @@ fn the_default_folder_is_made_in_the_home_folder() {
     assert!(queue.path(data).join("queue/lock").exists());
     assert!(queue.path(data).join("events.jsonl").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_display_the_app_gives_an_error() {
+    let queue = Queue::new();
+    for args in [&["app"][..], &["dashboard"], &["app", "--background"]] {
+        let mut command = queue.command(args);
+        let out = command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        let out = out.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let text = "hilera: cannot open a window: there is no display\n";
+        assert_eq!(stderr(&out), text, "{args:?}");
+    }
+}

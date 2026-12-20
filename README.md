@@ -9,24 +9,27 @@ hilera "<ticket and purpose>" <command> [arguments]
 hilera --low "<job>" <command>   # goes after the normal jobs
 hilera status                    # shows the active job and the waiting jobs
 hilera cancel "<job>"            # stops a waiting or active job
-hilera app                       # opens a window that shows the queue
-hilera dashboard                 # opens the web page http://127.0.0.1:4177/
+hilera dashboard                 # opens a window that shows the queue
 ```
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
 
 ## Files
 
-- `hilera`: the program that this Mac uses. It is not in git. "Install" tells you how to build it.
-- `hilera-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
-- `hilera-dashboard.html`: the live page.
+- `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Install" tells you how to build it.
 - `crates/hilera`: the command-line tool in Rust.
 - `crates/hilera-core`: the Rust library that the command-line tool and the app share.
-- `crates/hilera-app`: the window and the tray icon, with GPUI. Only the command `hilera app` uses it.
-
-The first three files must stay in the same folder.
+- `crates/hilera-app`: the window and the tray icon, with GPUI. Only the commands `hilera dashboard` and `hilera app` use it.
 
 ## The window
+
+The command `hilera dashboard` starts the app and returns when the window is open. The app continues to run after the terminal or the agent that started it ends. If the app already runs, the command shows the window of that app. Each queue has one app and one tray icon at most.
+
+If the window cannot open, the command shows the reason, and its exit code is 1. This occurs on a Linux computer without a display, and with a program that was built without the app. If there is no window after 60 seconds, the command stops the new app and fails too. If an app already runs but does not show its window within 55 seconds, the command fails and that app continues.
+
+The command `hilera app` does the same, but it runs until you quit the app, and the terminal shows the messages of the app. Use it to find a problem, or to start the app with a service manager. `hilera dashboard` starts this command in the background.
+
+On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
 The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
@@ -34,7 +37,7 @@ To cancel an active or waiting job, click the job and then click "Cancel Job". I
 
 The app also has an icon in the tray, which is the menu bar on macOS. Its menu shows the active job, the time that this job still needs, and the number of waiting jobs. If you close the window, the app continues to run. To open the window again, click "Open Window" in the menu of the icon. On macOS, you can also click the app in the Dock.
 
-To quit the app, click "Quit Hilera" in the menu, or press Command-Q on macOS or Control-Q on Linux in the window. The queue and its jobs then continue. The command `hilera app` runs until you quit the app. To continue to use the terminal, start `hilera app &`.
+To quit the app, click "Quit Hilera" in the menu, or press Command-Q on macOS or Control-Q on Linux in the window. The queue and its jobs then continue.
 
 On some Linux desktops with Wayland, for example GNOME, the window can have no title bar and no close button: use Control-W to close it or Control-Q to quit the app.
 
@@ -42,10 +45,7 @@ On Linux, some desktops do not show the icon, for example GNOME without an exten
 
 The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. On Linux, the CPU use of a process is the mean value since its start.
 
-The app and the web page can show different values:
-
-- The app shows the waiting jobs in the order in which they run. The web page does not know the limit of 20 minutes.
-- The app uses all jobs of the last 7 days for its list and for the expected times. The web page uses the last 200 jobs at most.
+The list of finished jobs and the expected times use all jobs of the last 7 days.
 
 ## Install
 
@@ -57,7 +57,7 @@ cp target/release/hilera hilera.new
 mv hilera.new hilera
 ```
 
-The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. A pull of the repository does not update `hilera`.
+The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. A pull of the repository does not update `hilera`.
 
 On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
 
@@ -81,7 +81,7 @@ The queue runs the waiting jobs in this order:
 2. Other normal jobs, in the order in which they came.
 3. Other low jobs, in the order in which they came.
 
-A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. The web page does not know the limit of 20 minutes, so it can show the waiting jobs in a different order. `status` and the window show the right order.
+A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. `status` and the window show the waiting jobs in this order.
 
 The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
 
@@ -126,10 +126,8 @@ A test draws the window with sample facts. To see the picture on macOS, set `HIL
 
 | Variable | Default | Content |
 | --- | --- | --- |
-| `HILERA_DIR` | `~/Library/Application Support/hilera/queue` | tickets, lock and active job |
+| `HILERA_DIR` | `~/Library/Application Support/hilera/queue` | tickets, locks, active job and number of the app process |
 | `HILERA_LOG` | `~/Library/Application Support/hilera/events.jsonl` | events of all jobs, for the history |
-| `HILERA_PORT` | `4177` | port of the dashboard |
-| `HILERA_NO_BROWSER` | not set | if set, the dashboard does not open the browser |
 
 On Linux, the data folder is `~/.local/state/hilera`. If `$XDG_STATE_HOME` is set, it replaces `~/.local/state`.
 
@@ -141,9 +139,9 @@ At the end of a job, the queue moves old events if the log has a job from more t
 
 - The old log file gets a name with a number, for example `events.1.jsonl`, in the same folder. You can delete these files. To find the newest file, use the modification date and not the number, because a move can use the number of a deleted file again.
 - The new log file has all jobs of the last 7 days and each job that still waits or runs. The old file has these jobs too. If you read both files, use the `id` to ignore the second copy.
-- The dashboard still shows the history of the last 7 days. The usual run times come only from the jobs in the log.
+- The window still shows the history of the last 7 days. The usual run times come only from the jobs in the log.
 
-To test a change without the real queue, set `HILERA_DIR` to an empty folder. The event log then goes into that folder too.
+To test a change without the real queue, set `HILERA_DIR` to an empty folder. The event log then goes into that folder too. `hilera dashboard` opens a separate app for that folder.
 
 ## Callers
 

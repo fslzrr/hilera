@@ -217,8 +217,7 @@ fn flag(value: &Value) -> bool {
     value.as_bool().unwrap_or(value.as_i64().unwrap_or(0) != 0)
 }
 
-/// The script or tool that does the work, to compare a job with earlier jobs. The rules are the
-/// same as in the Python dashboard.
+/// The script or tool that does the work, to compare a job with earlier jobs.
 fn kind(command: &[String]) -> Option<&str> {
     let base = |word: &'_ str| word.rfind('/').map_or(0, |slash| slash + 1);
     let mut words = command
@@ -434,7 +433,6 @@ mod tests {
         assert_eq!(history.usual(&[]), None);
     }
 
-    /// The expected values come from `kind()` in the Python dashboard.
     #[test]
     fn the_kind_of_a_command() {
         for (command, expected) in [

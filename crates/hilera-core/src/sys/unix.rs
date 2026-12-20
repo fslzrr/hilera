@@ -3,11 +3,14 @@ use std::{
     env,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        process::{CommandExt, ExitStatusExt},
+    io::{self, Read, Write},
+    os::{
+        fd::BorrowedFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
@@ -21,12 +24,13 @@ use rustix::{
     fs::{Access, access},
     io::{Errno, FdFlags, fcntl_setfd},
     process::{
-        Pid, Signal, geteuid, getpgrp, kill_process, kill_process_group, test_kill_process,
+        Pid, Signal, geteuid, getpgrp, kill_process, kill_process_group, setsid, test_kill_process,
         test_kill_process_group,
     },
+    stdio::{dup2_stderr, dup2_stdout},
 };
 use signal_hook::{
-    consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM},
+    consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM, SIGUSR1},
     flag,
     iterator::Signals,
 };
@@ -40,6 +44,94 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     thread::spawn(move || signals.forever().for_each(|_| action()));
     Ok(())
+}
+
+/// Calls `action` on its own thread each time that another process calls `wake` for this process.
+pub fn on_wake(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
+    let mut signals = Signals::new([SIGUSR1])?;
+    thread::spawn(move || signals.forever().for_each(|_| action()));
+    Ok(())
+}
+
+/// Sends a message to a process. A process that did not call `on_wake` ends. It is not an error if
+/// the process is already gone.
+pub fn wake(pid: i32) -> io::Result<()> {
+    match Pid::from_raw(pid).map(|pid| kill_process(pid, Signal::USR1)) {
+        Some(Err(error)) if error != Errno::SRCH => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Starts a command that continues to run after this process, its terminal and its caller end. It
+/// returns when the command calls `is_ready` or ends. The error has the messages of the command.
+pub fn start_in_background(command: &mut Command, limit: Duration) -> Result<(), String> {
+    let failed = |error: io::Error| format!("cannot start the app: {}", reason(&error));
+    // The caller can wait for the end of its own pipes, and the queue waits for the end of its
+    // lock. So the command must not inherit any of these files.
+    close_inherited_files_on_start();
+    // As in `start`: without this, a caller that ignores CHLD hides the exit code.
+    flag::register(SIGCHLD, Arc::default()).map_err(failed)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the function only makes system calls that are allowed here. It does not allocate.
+    unsafe {
+        command.pre_exec(|| {
+            // Signals that the caller blocks would stay blocked as long as the command runs.
+            let mut none = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            setsid()?;
+            Ok(())
+        })
+    };
+    let mut child = command.spawn().map_err(failed)?;
+    let mut stdout = child.stdout.take().expect("stdout is a pipe");
+    let (sender, answer) = mpsc::channel();
+    thread::spawn(move || sender.send(stdout.read(&mut [0]).unwrap_or(0)));
+    match answer.recv_timeout(limit) {
+        Ok(0) => {}
+        Ok(_) => return Ok(()),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let limit = limit.as_secs();
+            return Err(format!("the app did not open a window in {limit} seconds"));
+        }
+    }
+    // The command closed its output without an answer, so it is at its end.
+    let output = child.wait_with_output().map_err(failed)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let text = text.trim().trim_start_matches("hilera: ");
+    Err(match text {
+        "" => format!("the app stopped at its start: {}", output.status),
+        text => text.into(),
+    })
+}
+
+/// Ends the wait of `start_in_background` in the parent process. From this call on, the output of
+/// this process goes nowhere, because nobody reads it.
+pub fn is_ready() -> io::Result<()> {
+    let null = OpenOptions::new().write(true).open("/dev/null")?;
+    dup2_stderr(&null)?;
+    io::stdout().write_all(b"\n")?;
+    io::stdout().flush()?;
+    Ok(dup2_stdout(&null)?)
+}
+
+fn close_inherited_files_on_start() {
+    let files = fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    for file in files.filter_map(|file| file.file_name().to_str()?.parse().ok()) {
+        if file > 2 {
+            // SAFETY: this only changes a flag, and a file that is closed now gives an error.
+            let file = unsafe { BorrowedFd::borrow_raw(file) };
+            let _ = fcntl_setfd(file, FdFlags::CLOEXEC);
+        }
+    }
 }
 
 /// The process groups of a job. Groups that are gone can be missing. The first one is the group of
@@ -465,6 +557,32 @@ mod tests {
         assert_eq!(files.folder, "/a b");
         assert_eq!(files.outputs, ["/out", "/err"]);
         assert_eq!(parse_lsof(""), OpenFiles::default());
+    }
+
+    #[test]
+    fn a_command_in_the_background_tells_that_it_is_ready_or_why_it_failed() {
+        let _guard = crate::test_guard::starts_processes();
+        let start = |script: &str, limit| {
+            let mut command = Command::new("sh");
+            start_in_background(command.args(["-c", script]), Duration::from_secs(limit))
+        };
+        let begin = std::time::Instant::now();
+        assert_eq!(start("echo; exec sleep 5", 60), Ok(()));
+        assert!(
+            begin.elapsed().as_secs() < 5,
+            "it does not wait for the end"
+        );
+        assert_eq!(start("exit 0", 60), Ok(()));
+        let failed = start("echo 'hilera: no display' >&2; exit 1", 60);
+        assert_eq!(failed, Err("no display".into()));
+        let failed = start("exit 3", 60).unwrap_err();
+        assert!(failed.contains("exit status: 3"), "{failed}");
+        let failed = start("exec sleep 60", 1).unwrap_err();
+        assert!(failed.contains("in 1 seconds"), "{failed}");
+        let start = "ps -o pgid= -p $$ | grep -qw $$ || { echo no group >&2; exit 1; }";
+        let mut command = Command::new("sh");
+        let own_group = start_in_background(command.args(["-c", start]), Duration::from_secs(60));
+        assert_eq!(own_group, Ok(()));
     }
 
     #[test]
