@@ -1,0 +1,39 @@
+# mac-queue
+
+`mac-queue` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait in the order in which they came.
+
+## Use
+
+```sh
+mac-queue "<ticket and purpose>" <command> [arguments]
+mac-queue --low "<job>" <command>   # goes after all normal jobs
+mac-queue status                    # shows the active job and the waiting jobs
+mac-queue dashboard                 # opens http://127.0.0.1:4177/
+```
+
+To cancel a job, send TERM to its `mac-queue` process. Do not use `kill -9`, because the command then continues to run outside the queue.
+
+## Files
+
+- `mac-queue`: the queue (Perl).
+- `mac-queue-dashboard.py`: the local server of the live page (Python 3). It stops 30 minutes after the last open page.
+- `mac-queue-dashboard.html`: the live page.
+
+The three files must stay in the same folder. They use only the Perl and Python that are on the Mac.
+
+## Data and configuration
+
+| Variable | Default | Content |
+| --- | --- | --- |
+| `MAC_QUEUE_DIR` | `/tmp/reprise-mac-queue` | tickets, lock and active job |
+| `MAC_QUEUE_LOG` | `~/Library/Logs/reprise-mac-queue.jsonl` | events of all jobs, for the history |
+| `MAC_QUEUE_PORT` | `4177` | port of the dashboard |
+| `MAC_QUEUE_NO_BROWSER` | not set | if set, the dashboard does not open the browser |
+
+The default paths contain "reprise" because the queue started in that project. If you change `MAC_QUEUE_DIR` while jobs run, two jobs can run at the same time.
+
+To test a change without the real queue, set `MAC_QUEUE_DIR` to an empty folder. The event log then goes into that folder too.
+
+## Old location
+
+The folder `~/Development/reprise-docs/claude/tools` has links to the three files. Scripts of Reprise, for example `Scripts/full-check.sh`, still use that path. The scripts `check-before-push.sh`, `sim-run.sh` and `light-tests.sh` are specific to Reprise and stay there.
