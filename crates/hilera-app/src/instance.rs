@@ -72,7 +72,11 @@ impl Instance {
                 }
             }
             if start.elapsed() > limit {
-                return Err("the app already runs, but it does not show its window".into());
+                let process = asked.map(|text| format!(" (process {})", text.trim()));
+                return Err(format!(
+                    "the app already runs{}, but it does not show its window",
+                    process.unwrap_or_default()
+                ));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -147,6 +151,12 @@ mod tests {
         assert!(!second.is_finished(), "the app did not answer");
         first.announce().unwrap();
         assert_eq!(second.join().unwrap(), Ok(false));
+
+        // The user needs the number to end an app that does not answer.
+        let error = Instance::claim_in(dir, Duration::ZERO).err().unwrap();
+        let number = format!("(process {})", process::id());
+        assert!(error.contains(&number), "{error}");
+        woken.recv_timeout(limit).unwrap();
 
         // An app that gets the message and then ends gives no answer.
         let third = start();
