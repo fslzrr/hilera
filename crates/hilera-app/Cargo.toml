@@ -1,0 +1,21 @@
+[package]
+name = "hilera-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+hilera-core.workspace = true
+jiff.workspace = true
+notify.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple.workspace = true

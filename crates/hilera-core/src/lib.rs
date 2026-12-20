@@ -10,6 +10,7 @@ mod queue;
 pub mod sys;
 
 pub use cancel::Entry;
+pub use events::now;
 pub use history::{End, History, LoggedJob};
 pub use job::Job;
 pub use paths::Paths;

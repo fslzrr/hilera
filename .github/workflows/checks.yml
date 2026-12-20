@@ -29,6 +29,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
+      # This comes before the libraries for the window, because a server does not have them.
+      - name: Clippy without the app
+        run: cargo clippy -p hilera --locked --no-default-features -- -D warnings
+      - name: Install the libraries for the window
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
