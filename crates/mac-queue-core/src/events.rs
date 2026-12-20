@@ -244,6 +244,7 @@ mod tests {
 
     #[test]
     fn a_move_keeps_the_recent_and_the_live_jobs() {
+        let _guard = crate::test_guard::needs_locks();
         let own = std::process::id();
         let live = format!(
             "{}\n",
@@ -285,6 +286,7 @@ mod tests {
 
     #[test]
     fn a_log_without_jobs_older_than_14_days_stays() {
+        let _guard = crate::test_guard::needs_locks();
         let text = line("queued", "a", 13.0) + &line("queued", "b", 1.0);
         let (dir, path) = log(&text);
         assert!(move_old(&path, NOW).unwrap().is_none());
@@ -294,6 +296,7 @@ mod tests {
 
     #[test]
     fn the_modification_date_gives_the_order_of_the_old_files() {
+        let _guard = crate::test_guard::needs_locks();
         let (dir, path) = log("");
         let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
         let move_next = || {
@@ -315,6 +318,7 @@ mod tests {
 
     #[test]
     fn a_move_after_a_killed_move_uses_the_same_old_file() {
+        let _guard = crate::test_guard::needs_locks();
         let (dir, path) = log(&line("queued", "old", 15.0));
         // The state after a kill between the link and the rename.
         link_archive(&path).unwrap();
@@ -328,6 +332,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_move_keeps_the_permissions_of_the_log() {
+        let _guard = crate::test_guard::needs_locks();
         use std::os::unix::fs::PermissionsExt;
         let (_dir, path) = log(&line("queued", "old", 15.0));
         for mode in [0o644, 0o600] {
@@ -342,6 +347,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_named_pipe_as_the_log_does_not_block() {
+        let _guard = crate::test_guard::starts_processes();
         let dir = tempfile::tempdir().unwrap();
         let pipe = dir.path().join("pipe");
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
@@ -355,6 +361,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_the_log_stays_a_link() {
+        let _guard = crate::test_guard::needs_locks();
         let (dir, path) = log(&line("queued", "old", 15.0));
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
@@ -365,6 +372,7 @@ mod tests {
 
     #[test]
     fn a_move_loses_no_events_of_other_writers() {
+        let _guard = crate::test_guard::needs_locks();
         for _ in 0..3 {
             let (_dir, path) = log("{\"event\":\"queued\",\"id\":\"old\",\"t\":1}\n");
             let stop = AtomicBool::new(false);

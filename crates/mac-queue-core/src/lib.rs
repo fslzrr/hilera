@@ -1,5 +1,6 @@
 //! The code that the command-line tool and the app share.
 
+mod cancel;
 mod events;
 mod history;
 mod job;
@@ -7,6 +8,7 @@ mod paths;
 mod queue;
 pub mod sys;
 
+pub use cancel::Entry;
 pub use history::{End, History, LoggedJob};
 pub use job::Job;
 pub use paths::Paths;
@@ -28,4 +30,21 @@ macro_rules! say {
         use std::io::Write as _;
         let _ = std::io::stderr().write_all(format!("mac-queue: {}\n", format_args!($($arg)*)).as_bytes());
     }};
+}
+
+/// A new child process has a copy of each open file for an instant, and with it the file locks. So
+/// a test that starts processes must not run at the same time as a test that needs a free lock.
+#[cfg(test)]
+pub(crate) mod test_guard {
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static GUARD: RwLock<()> = RwLock::new(());
+
+    pub fn starts_processes() -> RwLockWriteGuard<'static, ()> {
+        GUARD.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn needs_locks() -> RwLockReadGuard<'static, ()> {
+        GUARD.read().unwrap_or_else(PoisonError::into_inner)
+    }
 }

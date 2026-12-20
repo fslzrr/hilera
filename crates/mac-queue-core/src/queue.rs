@@ -12,7 +12,7 @@ use crate::{Paths, events::now, reason, sys};
 /// - A ticket is a file for a waiting job. Its name gives the order: `<class>-<time>-<process>`.
 ///   Its process holds a file lock on it, and the system releases that lock when the process ends.
 /// - `lock` is held while a job runs.
-/// - `active` describes the job that runs.
+/// - `active` describes the job that runs. Its process holds a file lock on it, as on a ticket.
 pub struct Queue {
     pub paths: Paths,
 }
@@ -106,11 +106,15 @@ impl Queue {
             .open(self.paths.dir.join("lock"))
     }
 
-    pub(crate) fn set_active(&self, name: &str) -> io::Result<()> {
+    /// Describes the active job. The result holds the lock on the file.
+    pub(crate) fn set_active(&self, name: &str) -> io::Result<File> {
         let pid = process::id();
         let draft = self.paths.dir.join(format!("active-{pid}"));
-        fs::write(&draft, format!("{pid}\t{:.6}\t{name}", now()))?;
-        fs::rename(draft, self.paths.dir.join("active"))
+        let mut file = File::create(&draft)?;
+        file.lock()?;
+        write!(file, "{pid}\t{:.6}\t{name}", now())?;
+        fs::rename(draft, self.paths.dir.join("active"))?;
+        Ok(file)
     }
 
     pub(crate) fn clear_active(&self) {
@@ -126,14 +130,14 @@ impl Queue {
 }
 
 /// The process number in the name of a ticket, or `None` if the file is not a ticket.
-fn ticket_pid(id: &str) -> Option<i32> {
+pub(crate) fn ticket_pid(id: &str) -> Option<i32> {
     let rest = id.strip_prefix("0-").or_else(|| id.strip_prefix("1-"))?;
     rest.rsplit_once('-')?.1.parse().ok()
 }
 
 /// Tells if another open file holds the lock. The test uses a shared lock, so that two tests at the
 /// same time do not see each other.
-fn is_locked(file: &File) -> bool {
+pub(crate) fn is_locked(file: &File) -> bool {
     matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 

@@ -95,7 +95,7 @@ impl Queue {
     }
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
+fn until(what: &str, mut done: impl FnMut() -> bool) {
     let began = Instant::now();
     while !done() {
         assert!(began.elapsed() < Duration::from_secs(20), "timeout: {what}");
@@ -169,19 +169,221 @@ fn exit_codes_and_messages() {
     let out = queue.run(&["a job", "sh", "-c", "kill -KILL $$"]);
     assert_eq!(out.status.code(), Some(128 + 9));
 
-    let out = queue.run(&["a job", "no-such-command"]);
-    assert_eq!(out.status.code(), Some(127));
-    assert!(
-        stderr(&out)
-            .contains("\nmac-queue: cannot run no-such-command: No such file or directory\n"),
-        "{}",
-        stderr(&out)
-    );
-
-    for args in [&[][..], &["a job"], &["--low", "a job"]] {
+    for args in [
+        &[][..],
+        &["a job"],
+        &["--low", "a job"],
+        &["cancel"],
+        &["cancel", "a", "job"],
+    ] {
         let out = queue.run(args);
         assert_eq!(out.status.code(), Some(2));
         assert!(stderr(&out).starts_with("Use: mac-queue"));
+    }
+}
+
+#[test]
+fn a_command_that_cannot_run_fails_without_a_wait() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    fs::write(queue.path("plain"), "").unwrap();
+    fs::create_dir(queue.path("folder")).unwrap();
+    for (program, reason) in [
+        ("no-such-command", "No such file or directory"),
+        ("./no-such-command", "No such file or directory"),
+        ("", "No such file or directory"),
+        ("./plain", "Permission denied"),
+        ("./folder", "Permission denied"),
+        // This one is in PATH, but nobody can run it.
+        ("plain", "Permission denied"),
+    ] {
+        // The blocker still runs, so a wait would never end.
+        let out = queue
+            .command(&["a job", program])
+            .env("PATH", format!("/usr/bin:{}", queue.0.path().display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(127), "{program}");
+        assert_eq!(
+            stderr(&out),
+            format!("mac-queue: cannot run {program}: {reason}\n")
+        );
+    }
+    assert_eq!(queue.events().len(), 2, "only the blocker has events");
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+}
+
+#[test]
+fn cancel_removes_a_waiting_job() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let job = queue.start_waiting(&["a job", "touch", "ran"], "a job");
+    let other = queue.start_waiting(&["other", "true"], "other");
+    let out = queue.run(&["cancel", "a job"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "mac-queue: cancels \"a job\" (waiting)\nmac-queue: \"a job\" is canceled\n"
+    );
+    assert_eq!(
+        queue.status(),
+        "active: blocker (0 min)\nwaiting 1: other\n"
+    );
+    assert_eq!(code(job), Some(143));
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    assert_eq!(code(other), Some(0));
+    assert!(!queue.path("ran").exists());
+}
+
+#[test]
+fn cancel_stops_the_active_job_and_waits_for_its_child_processes() {
+    let queue = Queue::new();
+    let script = "(trap 'sleep 1; touch cleaned; exit' TERM; echo > ready; \
+                  while :; do sleep 0.1; done) & wait";
+    let job = queue.start(&["a job", "sh", "-c", script]);
+    queue.until_file("ready");
+    let out = queue.run(&["cancel", "a job"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(queue.path("cleaned").exists());
+    assert_eq!(queue.status(), "active: nothing\n");
+    let end = queue.events().pop().unwrap();
+    assert_eq!((&end["code"], &end["stopped"]), (&143.into(), &1.into()));
+    assert_eq!(code(job), Some(143));
+}
+
+#[test]
+fn cancel_stops_a_child_process_with_its_own_group() {
+    let queue = Queue::new();
+    let child = "setpgrp; $SIG{TERM} = sub { sleep 1; open F, '>cleaned'; exit }; \
+                 open F, '>child'; print F \"$$\\n\"; close F; sleep 1 while 1";
+    let job = queue.start(&["a job", "sh", "-c", "perl -e \"$0\" & wait", child]);
+    let child = queue.pid("child");
+    let out = queue.run(&["cancel", "a job"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(queue.path("cleaned").exists());
+    until_gone(child);
+    assert_eq!(code(job), Some(143));
+}
+
+#[test]
+fn a_stop_tells_once_that_it_cannot_search_for_child_processes() {
+    let queue = Queue::new();
+    let ps = queue.path("ps");
+    let script = "trap '/bin/sleep 1; exit 3' TERM; echo $$ > child; \
+                  while :; do /bin/sleep 0.1; done";
+    for (reason, fake) in [
+        ("No such file or directory", None),
+        ("exit status: 1", Some("exit 1")),
+        // The end by force must also reach a child process of "ps".
+        (
+            "no answer after 5 s",
+            Some("/bin/sleep 60 & echo $! > hung; wait"),
+        ),
+    ] {
+        if let Some(fake) = fake {
+            fs::write(&ps, format!("#!/bin/sh\n{fake}\n")).unwrap();
+            fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = fs::remove_file(queue.path("child"));
+        let job = queue
+            .command(&["a job", "/bin/sh", "-c", script])
+            .env("PATH", queue.0.path())
+            .spawn()
+            .unwrap();
+        queue.pid("child");
+        let began = Instant::now();
+        send(&job, Signal::TERM);
+        let out = job.wait_with_output().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(40), "{reason}");
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        let message = format!("mac-queue: cannot run ps: {reason}. Child processes");
+        assert_eq!(
+            stderr(&out).matches(&message).count(),
+            1,
+            "{}",
+            stderr(&out)
+        );
+    }
+    until_gone(queue.pid("hung"));
+}
+
+#[test]
+fn cancel_stops_suspended_processes() {
+    let queue = Queue::new();
+    let began = Instant::now();
+    let active = queue.start(&["active", "sh", "-c", "echo $$ > child; exec sleep 60"]);
+    let child = queue.pid("child");
+    let waiting = queue.start_waiting(&["waiting", "true"], "waiting");
+    kill_process(child, Signal::STOP).unwrap();
+    for (name, job) in [("waiting", waiting), ("active", active)] {
+        send(&job, Signal::STOP);
+        let mut cancel = queue.start(&["cancel", name]);
+        until("the cancel ends", || cancel.try_wait().unwrap().is_some());
+        assert_eq!(code(job), Some(143), "{name}");
+    }
+    assert!(began.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn cancel_needs_a_process_number_if_two_jobs_have_the_same_name() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let first = queue.start_waiting(&["same", "true"], "same");
+    let second = queue.start(&["same", "true"]);
+    until("both jobs wait", || queue.status().contains("waiting 2"));
+
+    let out = queue.run(&["cancel", "same"]);
+    assert_eq!(out.status.code(), Some(1));
+    for job in [&first, &second] {
+        let line = format!("mac-queue: {} \"same\" (waiting)\n", job.id());
+        assert!(stderr(&out).contains(&line), "{}", stderr(&out));
+    }
+
+    let out = queue.run(&["cancel", &second.id().to_string()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(code(second), Some(143));
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+    assert_eq!(code(first), Some(0));
+}
+
+#[test]
+fn cancel_never_stops_a_process_that_is_not_a_queue() {
+    let queue = Queue::new();
+    let out = queue.run(&["cancel", "a job"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "mac-queue: cannot cancel \"a job\": no such job\n"
+    );
+
+    // Files of a killed queue, whose process number now belongs to this test process.
+    let pid = std::process::id();
+    fs::write(queue.path("active"), format!("{pid}\t1000000000.0\tkilled")).unwrap();
+    fs::write(
+        queue.path(&format!("0-1000000000.000000-{pid}")),
+        "killed\n",
+    )
+    .unwrap();
+    for which in ["killed", &pid.to_string()] {
+        assert_eq!(queue.run(&["cancel", which]).status.code(), Some(1));
+    }
+}
+
+#[test]
+fn cancel_at_the_start_of_a_job_waits_for_its_end() {
+    for step in 0..40 {
+        let queue = Queue::new();
+        let job = queue.start(&["a job", "sleep", "30"]);
+        until("the ticket", || queue.path("events.jsonl").exists());
+        sleep(Duration::from_micros(step * 250));
+        let out = queue.run(&["cancel", "a job"]);
+        assert_eq!(out.status.code(), Some(0), "step {step}: {}", stderr(&out));
+        let end = queue.events().pop().unwrap();
+        assert_eq!(end["event"], "ended", "step {step}");
+        assert_eq!(code(job), Some(143), "step {step}");
     }
 }
 

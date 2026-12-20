@@ -389,6 +389,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_named_pipe_as_the_log_does_not_block() {
+        let _guard = crate::test_guard::starts_processes();
         let log = Log::new();
         let made = std::process::Command::new("mkfifo")
             .arg(log.path())

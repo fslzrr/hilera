@@ -1,4 +1,5 @@
-//! The command-line tool. It has the same commands, messages and exit codes as the Perl tool.
+//! The command-line tool. It has the commands, messages and exit codes of the Perl tool, and the
+//! command "cancel".
 
 use std::{
     env,
@@ -7,9 +8,9 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use mac_queue_core::{Job, Paths, Queue, reason, say, sys};
+use mac_queue_core::{Entry, Job, Paths, Queue, reason, say, sys};
 
-const USE: &str = "Use: mac-queue [--low] \"<job>\" <command> [arguments]  |  mac-queue status  |  mac-queue dashboard";
+const USE: &str = "Use: mac-queue [--low] \"<job>\" <command> [arguments]  |  mac-queue status  |  mac-queue cancel <job or process number>  |  mac-queue dashboard";
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
@@ -17,18 +18,19 @@ fn main() -> ExitCode {
     let code = match args.as_slice() {
         [only] if only == "status" => status(&queue).map(|()| 0),
         [only] if only == "dashboard" => dashboard(&queue),
+        [first, rest @ ..] if first == "cancel" => match rest {
+            [which] => cancel(&queue, &which.to_string_lossy()),
+            // A job name without quotes must not start a job with the name "cancel".
+            _ => Ok(wrong_use()),
+        },
         _ => match job(args) {
             // The job that called this one already has the place in the queue.
             Some(job) if is_held() => {
                 let error = sys::replace(&mut job.command());
-                say!("cannot run {}: {}", job.program.display(), reason(&error));
-                Ok(127)
+                Ok(job.cannot_run(&error))
             }
             Some(job) => job.run(&queue),
-            None => {
-                let _ = writeln!(io::stderr(), "{USE}");
-                Ok(2)
-            }
+            None => Ok(wrong_use()),
         },
     };
     code.unwrap_or_else(|error| {
@@ -36,6 +38,11 @@ fn main() -> ExitCode {
         1
     })
     .into()
+}
+
+fn wrong_use() -> u8 {
+    let _ = writeln!(io::stderr(), "{USE}");
+    2
 }
 
 fn job(args: Vec<OsString>) -> Option<Job> {
@@ -62,6 +69,32 @@ fn status(queue: &Queue) -> io::Result<()> {
     // The reader can close the output early, for example "head -1". That is not an error.
     let _ = io::stdout().write_all(text.as_bytes());
     Ok(())
+}
+
+/// Cancels the job with this name or process number, and returns when the job ended.
+fn cancel(queue: &Queue, which: &str) -> io::Result<u8> {
+    let mut found = queue.entries()?;
+    found.retain(|entry| entry.name == which || entry.pid.to_string() == which);
+    let state = |entry: &Entry| if entry.active { "active" } else { "waiting" };
+    match found.as_slice() {
+        [] => {
+            say!("cannot cancel \"{which}\": no such job");
+            Ok(1)
+        }
+        [entry] => {
+            say!("cancels \"{}\" ({})", entry.name, state(entry));
+            queue.cancel(entry)?;
+            say!("\"{}\" is canceled", entry.name);
+            Ok(0)
+        }
+        _ => {
+            say!("cannot cancel \"{which}\": more than one job. Use a process number:");
+            for entry in &found {
+                say!("{} \"{}\" ({})", entry.pid, entry.name, state(entry));
+            }
+            Ok(1)
+        }
+    }
 }
 
 /// Starts the Python server of the web page. Its file must be in the same folder as this binary.

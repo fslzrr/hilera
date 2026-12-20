@@ -20,8 +20,11 @@ use crate::{
 const POLL: Duration = Duration::from_millis(500);
 /// How often a waiting job tells the user that it waits.
 const REMIND: Duration = Duration::from_secs(60);
-/// After a stop, the time that the child processes of a command have to end.
+/// After a stop, the time that a command has to end. After that, its child processes get the same
+/// time.
 const GRACE: Duration = Duration::from_secs(60);
+/// After a stop, how often the queue looks for new processes of the job.
+const WATCH: Duration = Duration::from_millis(200);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
 
@@ -46,6 +49,11 @@ impl Job {
 
     /// Waits for the turn of this job, runs it and returns its exit code.
     pub fn run(&self, queue: &Queue) -> io::Result<u8> {
+        // A command that cannot start must not wait for its turn first.
+        if let Err(error) = sys::can_run(&self.program) {
+            return Ok(self.cannot_run(&error));
+        }
+
         // Stop signals go through this channel. None gets lost, whatever this process does.
         let (sender, signals) = mpsc::channel();
         let stops = sender.clone();
@@ -61,7 +69,8 @@ impl Job {
             return Ok(STOPPED);
         }
 
-        queue.set_active(&self.name)?;
+        // Who cancels this job waits for the end of this lock.
+        let active = queue.set_active(&self.name)?;
         drop(ticket);
         say!(
             "\"{}\" starts after {} s",
@@ -72,27 +81,17 @@ impl Job {
         record.started();
         let mut stopped = false;
         let code = match sys::start(self.command().env("MAC_QUEUE_HELD", "1"), &lock) {
-            Ok((mut child, group)) => {
+            Ok((mut child, mut group)) => {
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
-                let status = loop {
-                    match signals.recv().map_err(io::Error::other)? {
-                        Signal::Stop => {
-                            stopped = true;
-                            group.stop();
-                        }
-                        Signal::Ended(status) => break status?,
-                    }
-                };
+                let status;
+                (status, stopped) = until_ended(&mut group, GRACE, &signals)?;
                 if stopped {
                     // The next job must have a free computer.
-                    finish(group, GRACE, &signals);
+                    finish(&mut group, GRACE, &signals);
                 }
                 sys::exit_code(status)
             }
-            Err(error) => {
-                say!("cannot run {}: {}", self.program.display(), reason(&error));
-                127
-            }
+            Err(error) => self.cannot_run(&error),
         };
         queue.clear_active();
         say!(
@@ -104,9 +103,17 @@ impl Job {
         // A background process of the command can still have the lock file open. This unlocks it for
         // that process too. Only after "kill -9" of this process does the command keep the lock.
         lock.unlock()?;
-        // The next job does not wait for this. A problem with the log must never stop a job.
+        drop(active);
+        // The next job and "cancel" do not wait for this. A problem with the log must never stop a
+        // job.
         let _ = events::move_old(&queue.paths.log, events::now());
         Ok(code)
+    }
+
+    /// Tells the user about the error and returns the exit code for it.
+    pub fn cannot_run(&self, error: &io::Error) -> u8 {
+        say!("cannot run {}: {}", self.program.display(), reason(error));
+        127
     }
 
     /// Returns true when this job has the lock, and false if a stop signal came first.
@@ -143,18 +150,58 @@ impl Job {
     }
 }
 
-/// Waits until the whole group is gone. After `grace`, it ends the rest by force.
+/// Waits until the command ends. It passes each stop on to the group. If the command still runs
+/// `grace` after the first stop, it ends the group by force. The result tells if a stop came.
+fn until_ended(
+    group: &mut Group,
+    grace: Duration,
+    signals: &Receiver<Signal>,
+) -> io::Result<(ExitStatus, bool)> {
+    let mut stopped: Option<Instant> = None;
+    let mut killed = false;
+    loop {
+        let signal = match stopped {
+            Some(since) if !killed => {
+                // A command that handles the stop can still start processes.
+                group.find_children();
+                if since.elapsed() >= grace {
+                    killed = true;
+                    group.kill();
+                    continue;
+                }
+                signals.recv_timeout(WATCH)
+            }
+            _ => signals.recv().map_err(RecvTimeoutError::from),
+        };
+        match signal {
+            Ok(Signal::Stop) => {
+                stopped.get_or_insert_with(Instant::now);
+                group.find_children();
+                group.stop();
+            }
+            Ok(Signal::Ended(status)) => return Ok((status?, stopped.is_some())),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+}
+
+/// Waits until all process groups of the job are gone. After `grace`, it ends the rest by force.
 ///
 /// On macOS, a child process that starts at the instant of the stop can miss the signal. It then
-/// runs until the end of `grace`. This does not repeat the signal, because a second TERM can cut
-/// off the clean-up of the other processes.
-fn finish(group: Group, grace: Duration, signals: &Receiver<Signal>) {
+/// runs until the end of `grace`. The same is true for a process that starts after the stop. This
+/// does not repeat the signal, because a second TERM can cut off the clean-up of the job.
+fn finish(group: &mut Group, grace: Duration, signals: &Receiver<Signal>) {
     let began = Instant::now();
-    while group.is_alive() {
-        if began.elapsed() > grace {
+    loop {
+        group.find_children();
+        if !group.is_alive() {
+            return;
+        }
+        if began.elapsed() >= grace {
             return group.kill();
         }
-        if let Ok(Signal::Stop) = signals.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(Signal::Stop) = signals.recv_timeout(WATCH) {
             group.stop();
         }
     }
@@ -220,10 +267,13 @@ impl Drop for Record<'_> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{io::Read, process::Stdio};
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+    };
 
-    #[test]
-    fn finish_ends_a_group_that_ignores_the_stop() {
+    /// Starts a shell that ignores TERM.
+    fn start_stubborn() -> (process::Child, Group) {
         let lock = File::open("/dev/null").unwrap();
         let mut command = Command::new("sh");
         command
@@ -240,9 +290,62 @@ mod tests {
             .unwrap()
             .read_exact(&mut [0; 5])
             .unwrap();
+        (child, group)
+    }
+
+    #[test]
+    fn a_command_that_ignores_the_stop_ends_by_force() {
+        let _guard = crate::test_guard::starts_processes();
+        let (mut child, mut group) = start_stubborn();
+        let (sender, signals) = mpsc::channel();
+        sender.send(Signal::Stop).unwrap();
+        thread::spawn(move || sender.send(Signal::Ended(child.wait())));
+        let (status, stopped) =
+            until_ended(&mut group, Duration::from_millis(300), &signals).unwrap();
+        assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
+    }
+
+    #[test]
+    fn a_process_group_that_starts_after_the_stop_ends_by_force() {
+        let _guard = crate::test_guard::starts_processes();
+        let step = "setpgrp; $| = 1; print \"$$\\n\"; sleep 30";
+        for script in [
+            // The command itself handles the stop.
+            "trap 'perl -e \"$0\"' TERM; echo ready; while :; do sleep 0.1; done",
+            // The command ends at once, and its child process handles the stop.
+            "(trap 'perl -e \"$0\"; exit' TERM; echo ready; while :; do sleep 0.1; done) & wait",
+        ] {
+            let lock = File::open("/dev/null").unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", script, step]).stdout(Stdio::piped());
+            let (mut child, mut group) = sys::start(&mut command, &lock).unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+
+            let (sender, signals) = mpsc::channel();
+            let _open = sender.clone();
+            sender.send(Signal::Stop).unwrap();
+            thread::spawn(move || sender.send(Signal::Ended(child.wait())));
+            let grace = Duration::from_secs(2);
+            until_ended(&mut group, grace, &signals).unwrap();
+            finish(&mut group, grace, &signals);
+
+            let pid = lines.next().unwrap().unwrap().parse().unwrap();
+            let began = Instant::now();
+            while sys::process_exists(pid) {
+                assert!(began.elapsed() < Duration::from_secs(10), "{script}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn finish_ends_a_group_that_ignores_the_stop() {
+        let _guard = crate::test_guard::starts_processes();
+        let (mut child, mut group) = start_stubborn();
         group.stop();
         let (_sender, signals) = mpsc::channel();
-        finish(group, Duration::from_millis(300), &signals);
+        finish(&mut group, Duration::from_millis(300), &signals);
         assert_eq!(sys::exit_code(child.wait().unwrap()), 128 + 9);
     }
 }
