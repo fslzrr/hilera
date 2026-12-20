@@ -47,6 +47,10 @@ pub fn on_stop(mut action: impl FnMut() + Send + 'static) -> io::Result<()> {
 #[derive(Debug)]
 pub struct Group {
     ids: Vec<Pid>,
+    /// The group of the command.
+    command: Pid,
+    /// Why the group of the command is missing in `ids`.
+    lost: Option<Errno>,
     /// The user knows that the search for child processes failed.
     told: bool,
 }
@@ -102,8 +106,21 @@ impl Group {
     /// system can give their numbers to other processes.
     pub fn is_alive(&mut self) -> bool {
         self.ids
-            .retain(|group| test_kill_process_group(*group).is_ok());
+            .retain(|group| match test_kill_process_group(*group) {
+                Ok(()) => true,
+                Err(error) => {
+                    if *group == self.command {
+                        self.lost = Some(error);
+                    }
+                    false
+                }
+            });
         !self.ids.is_empty()
+    }
+
+    /// The error of the system for the group of the command, after `is_alive` forgot it.
+    pub fn lost(&self) -> Option<io::Error> {
+        self.lost.map(io::Error::from)
     }
 
     fn send(&self, signal: Signal) {
@@ -297,8 +314,11 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
     // "posix_spawnp". On Linux, only "execvp" runs a script without a "#!" line in the shell.
     unsafe { command.pre_exec(|| Ok(())) };
     let child = command.spawn()?;
+    let command = Pid::from_child(&child);
     let group = Group {
-        ids: vec![Pid::from_child(&child)],
+        ids: vec![command],
+        command,
+        lost: None,
         told: false,
     };
     Ok((child, group))
