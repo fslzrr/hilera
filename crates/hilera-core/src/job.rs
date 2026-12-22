@@ -26,9 +26,9 @@ const GRACE: Duration = Duration::from_secs(60);
 /// After a stop, how often the queue looks for new processes of the job.
 const WATCH: Duration = Duration::from_millis(200);
 /// How long a command can run after this process can no longer signal it, before the user gets a
-/// message. The system refuses the signals for the group of the command, because the group belongs
-/// to another user. Or all groups are gone. In the normal case, the end of the command arrives
-/// almost at once.
+/// message. The system refuses the signals for the group of the command, for example because the
+/// group belongs to another user. Or all groups are gone. In the normal case, the end of the
+/// command arrives almost at once.
 const LOST: Duration = Duration::from_secs(5);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
