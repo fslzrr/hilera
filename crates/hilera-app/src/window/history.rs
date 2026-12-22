@@ -1,10 +1,10 @@
 //! The card with the finished jobs.
 
 use gpui::{Context, Div, FontWeight, IntoElement, div, list, prelude::*, px};
-use hilera_core::dashboard::{JobView, Snapshot};
+use hilera_core::dashboard::{JobView, Snapshot, duration};
 
 use super::{
-    MainWindow, card, details, heading, length,
+    MainWindow, card, details, gigabytes, heading, length,
     queue::{job_button, one_line},
     tag,
     theme::Theme,
@@ -46,7 +46,9 @@ impl MainWindow {
                 .border_t_1()
                 .border_color(theme.line)
                 .child(cells(button, job, theme))
-                .when(is_open, |this| this.child(details(job, None, theme).pb_2()))
+                .when(is_open, |this| {
+                    this.child(details(job, used(job), theme).pb_2())
+                })
                 .into_any_element()
         });
         card.child(
@@ -71,6 +73,13 @@ impl MainWindow {
 
 const RESULT: gpui::Pixels = px(150.);
 const TIME: gpui::Pixels = px(84.);
+
+/// What a job used until its end. Jobs of an older version do not have it.
+fn used(job: &JobView) -> Option<(&'static str, String)> {
+    let used = job.ended?.used?;
+    let (time, memory) = (duration(used.cpu_time), gigabytes(used.peak_memory));
+    Some(("Used", format!("{time} CPU time, at most {memory} memory")))
+}
 
 fn cells(row: impl ParentElement + IntoElement, job: &JobView, theme: Theme) -> impl IntoElement {
     let outcome = job.outcome();

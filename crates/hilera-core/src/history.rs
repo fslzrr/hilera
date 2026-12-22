@@ -9,6 +9,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
+    Used,
     events::{self, Event},
     sys,
 };
@@ -63,6 +64,8 @@ pub struct End {
     pub time: f64,
     pub code: Option<i64>,
     pub stopped: bool,
+    /// Older versions of `hilera` did not measure this.
+    pub used: Option<Used>,
 }
 
 impl History {
@@ -171,6 +174,7 @@ impl History {
                     time: event.time,
                     code: event.fields["code"].as_i64(),
                     stopped: flag(&event.fields["stopped"]),
+                    used: used(&event.fields),
                 });
             }
             _ => return,
@@ -210,6 +214,14 @@ impl LoggedJob {
     pub fn run_time(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.ended?.time - self.started?).ok()
     }
+}
+
+/// `None` if a value is missing or not a number.
+fn used(fields: &Value) -> Option<Used> {
+    Some(Used {
+        cpu_time: fields["cpu_time"].as_f64()?,
+        peak_memory: fields["peak_memory"].as_u64()?,
+    })
 }
 
 /// The log has 0 and 1 for false and true.
@@ -324,8 +336,36 @@ mod tests {
             time: 115.0,
             code: Some(3),
             stopped: false,
+            used: None,
         });
         assert_eq!(history.jobs(), [job]);
+    }
+
+    #[test]
+    fn the_end_of_a_job_has_what_it_used() {
+        let log = Log::new();
+        let fields = [
+            "\"cpu_time\":12.5,\"peak_memory\":4000",
+            "\"cpu_time\":\"a\",\"peak_memory\":4000",
+            "\"cpu_time\":12.5",
+        ];
+        for (n, fields) in fields.into_iter().enumerate() {
+            let id = n.to_string();
+            log.add(queued(&id, "make") + &started(&id));
+            log.add(ended(&id, 5, 0).replace('}', &format!(",{fields}}}")));
+        }
+        let mut history = History::new(log.path());
+        history.refresh().unwrap();
+        let used: Vec<_> = history
+            .jobs()
+            .iter()
+            .map(|j| j.ended.unwrap().used)
+            .collect();
+        let first = Used {
+            cpu_time: 12.5,
+            peak_memory: 4000,
+        };
+        assert_eq!(used, [Some(first), None, None]);
     }
 
     #[test]

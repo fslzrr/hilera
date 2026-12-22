@@ -8,6 +8,7 @@ mod job;
 mod paths;
 mod queue;
 pub mod sys;
+mod usage;
 
 pub use cancel::Entry;
 pub use events::now;
@@ -15,6 +16,7 @@ pub use history::{End, History, LoggedJob};
 pub use job::Job;
 pub use paths::Paths;
 pub use queue::Queue;
+pub use usage::Used;
 
 /// The message of an error without the " (os error 2)" that Rust adds.
 pub fn reason(error: &std::io::Error) -> String {

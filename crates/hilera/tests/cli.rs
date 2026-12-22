@@ -477,6 +477,9 @@ fn events_have_the_format_of_the_perl_tool() {
         id.starts_with("1-") && id.ends_with(&format!("-{pid}")),
         "{id}"
     );
+    let end = events[2].as_object_mut().unwrap();
+    assert!(end.remove("cpu_time").unwrap().as_f64().is_some());
+    assert!(end.remove("peak_memory").unwrap().as_u64() > Some(100_000));
     for event in &mut events {
         let time = event.as_object_mut().unwrap().remove("t").unwrap();
         assert!(time.as_f64().unwrap() > 1.7e9);
@@ -503,6 +506,21 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
+}
+
+#[test]
+fn the_end_of_a_job_has_the_time_of_all_its_processes() {
+    let queue = Queue::new();
+    // Each process ends before or between two measurements. The first one has another parent
+    // process, which waits for it.
+    let work = "perl -e 'while ((times)[0] < 0.3) {}'";
+    let script = format!("({work}; :); {work} & {work}; wait");
+    let out = queue.run(&["a job", "sh", "-c", &script]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let end = queue.events().pop().unwrap();
+    let time = end["cpu_time"].as_f64().unwrap();
+    assert!((0.85..5.0).contains(&time), "{end}");
+    assert!(end["peak_memory"].as_u64() > Some(500_000), "{end}");
 }
 
 #[test]

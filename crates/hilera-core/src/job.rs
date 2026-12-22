@@ -12,8 +12,9 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    Queue, events, reason, say,
+    Queue, Used, events, reason, say,
     sys::{self, Group},
+    usage::Measurement,
 };
 
 /// How often a waiting job looks if it is the next one.
@@ -85,8 +86,10 @@ impl Job {
         let started = Instant::now();
         record.started();
         let mut stopped = false;
+        let mut used = None;
         let code = match sys::start(self.command().env("HILERA_HELD", "1"), &lock) {
             Ok((mut child, mut group)) => {
+                let measurement = Measurement::start();
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
                 let status;
                 (status, stopped) = until_ended(&mut group, GRACE, &signals)?;
@@ -94,6 +97,7 @@ impl Job {
                     // The next job must have a free computer.
                     finish(&mut group, GRACE, &signals);
                 }
+                used = measurement.end();
                 sys::exit_code(status)
             }
             Err(error) => self.cannot_run(&error),
@@ -104,7 +108,7 @@ impl Job {
             self.name,
             started.elapsed().as_secs()
         );
-        record.ended(code, stopped);
+        record.ended(code, stopped, used);
         // A background process of the command can still have the lock file open. This unlocks it for
         // that process too. Only after "kill -9" of this process does the command keep the lock.
         lock.unlock()?;
@@ -271,19 +275,22 @@ impl<'a> Record<'a> {
         );
     }
 
-    fn ended(&mut self, code: u8, stopped: bool) {
+    fn ended(&mut self, code: u8, stopped: bool, used: Option<Used>) {
         self.open = false;
-        events::write(
-            &self.queue.paths.log,
-            json!({"event": "ended", "id": self.id, "code": code, "stopped": u8::from(stopped)}),
-        );
+        let mut event =
+            json!({"event": "ended", "id": self.id, "code": code, "stopped": u8::from(stopped)});
+        if let Some(used) = used {
+            event["cpu_time"] = json!((used.cpu_time * 1000.0).round() / 1000.0);
+            event["peak_memory"] = json!(used.peak_memory);
+        }
+        events::write(&self.queue.paths.log, event);
     }
 }
 
 impl Drop for Record<'_> {
     fn drop(&mut self) {
         if self.open {
-            self.ended(STOPPED, true);
+            self.ended(STOPPED, true, None);
         }
     }
 }

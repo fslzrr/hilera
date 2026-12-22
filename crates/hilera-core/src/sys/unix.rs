@@ -1,3 +1,5 @@
+mod tasks;
+
 use std::{
     collections::BTreeSet,
     env,
@@ -18,6 +20,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+pub use tasks::{Task, TaskUse, arguments, largest_child, task_use, tasks};
 
 use crate::{reason, say};
 use rustix::{
@@ -315,20 +319,16 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, String)> {
 }
 
 /// A process of any user.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
     pub pid: i32,
     pub parent: i32,
-    /// 100 is one core. On Linux, this is the mean value since the start of the process.
-    pub cpu: f64,
-    /// In bytes.
-    pub memory: u64,
     pub command: String,
 }
 
 /// All processes that run now.
 pub fn processes() -> io::Result<Vec<Process>> {
-    let table = ps(&["pid=", "ppid=", "pcpu=", "rss=", "args="])?;
+    let table = ps(&["pid=", "ppid=", "args="])?;
     Ok(table.lines().filter_map(parse_process).collect())
 }
 
@@ -342,9 +342,6 @@ fn parse_process(line: &str) -> Option<Process> {
     Some(Process {
         pid: word()?.parse().ok()?,
         parent: word()?.parse().ok()?,
-        // Some languages use a decimal comma.
-        cpu: word()?.replace(',', ".").parse().ok()?,
-        memory: word()?.parse::<u64>().ok()? * 1024,
         command: rest.trim_start().to_string(),
     })
 }
@@ -567,7 +564,6 @@ mod tests {
         let own = std::process::id() as i32;
         let all = processes().unwrap();
         let own = all.iter().find(|process| process.pid == own).unwrap();
-        assert!(own.memory > 100_000, "{own:?}");
         assert!(own.command.contains("hilera_core"), "{own:?}");
         assert!(all.iter().any(|process| process.pid == own.parent));
     }
@@ -582,9 +578,8 @@ mod tests {
 
     #[test]
     fn a_line_of_ps() {
-        let process = parse_process("  12     1  99,5   2048 /usr/bin/a  b c").unwrap();
+        let process = parse_process("  12     1 /usr/bin/a  b c").unwrap();
         assert_eq!((process.pid, process.parent), (12, 1));
-        assert_eq!((process.cpu, process.memory), (99.5, 2_097_152));
         assert_eq!(process.command, "/usr/bin/a  b c");
         assert_eq!(parse_process("no process"), None);
     }
