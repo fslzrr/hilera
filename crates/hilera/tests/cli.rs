@@ -479,7 +479,8 @@ fn events_have_the_format_of_the_perl_tool() {
     );
     let end = events[2].as_object_mut().unwrap();
     assert!(end.remove("cpu_time").unwrap().as_f64().is_some());
-    assert!(end.remove("peak_memory").unwrap().as_u64() > Some(100_000));
+    let memory = end.remove("peak_memory").unwrap();
+    assert!(memory.as_u64() > Some(100_000), "{memory}");
     for event in &mut events {
         let time = event.as_object_mut().unwrap().remove("t").unwrap();
         assert!(time.as_f64().unwrap() > 1.7e9);

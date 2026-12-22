@@ -117,7 +117,7 @@ The code that differs per operating system is in `crates/hilera-core/src/sys`.
 The queue process measures its job every 2 seconds, also if the app does not run. At the end of the job, it writes two values to the `ended` event of the log:
 
 - `cpu_time`: the CPU time of the job in seconds. It includes processes that ended between two measurements, because the system adds their time to the parent process. The time of a process that lost its parent, or of a simulator, can miss the part after the last measurement.
-- `peak_memory`: the highest measured memory in bytes. A shorter peak between two measurements can be missing. On macOS, this is the memory that Activity Monitor shows. On Linux, it is the sum of the resident memory, so memory that processes share counts more than one time.
+- `peak_memory`: the highest measured memory in bytes. A shorter peak of many processes together can be missing. The value is never below the highest resident memory of the largest single child process that ended. On macOS, this is the memory that Activity Monitor shows. On Linux, it is the sum of the resident memory, so memory that processes share counts more than one time.
 
 An event of an older version does not have these fields. An event also does not have them if the command did not start.
 

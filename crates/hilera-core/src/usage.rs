@@ -29,7 +29,8 @@ const FIRST: Duration = Duration::from_millis(50);
 pub struct Used {
     /// In seconds.
     pub cpu_time: f64,
-    /// The highest measured value, in bytes.
+    /// The highest measured value, in bytes. It is never below the memory of the largest process
+    /// that the command or its child processes waited for.
     pub peak_memory: u64,
 }
 
@@ -64,11 +65,8 @@ impl Measurement {
         meter.measure();
         Some(Used {
             cpu_time: meter.cpu_time,
-            peak_memory: match meter.peak_memory {
-                // The command ended before the first measurement.
-                0 => sys::largest_child(),
-                peak => peak,
-            },
+            // A process can start, use much memory and end between two measurements.
+            peak_memory: meter.peak_memory.max(sys::largest_child()),
         })
     }
 }
