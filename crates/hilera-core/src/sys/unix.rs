@@ -141,10 +141,28 @@ pub struct Group {
     ids: Vec<Pid>,
     /// The group of the command.
     command: Pid,
-    /// Why the group of the command is missing in `ids`.
+    /// The last error of the system for the group of the command. It is also the reason why the
+    /// group is missing in `ids`.
     lost: Option<Errno>,
+    /// The command ended.
+    ended: bool,
     /// The user knows that the search for child processes failed.
     told: bool,
+    /// Sends a signal to a process group, or only tests the group with `None`. Tests replace it to
+    /// get the errors of the system.
+    system: SignalGroup,
+}
+
+/// The answer of the system to a signal.
+pub(crate) type Answer = Result<(), Errno>;
+
+type SignalGroup = fn(Pid, Option<Signal>) -> Answer;
+
+pub(crate) fn signal_group(group: Pid, signal: Option<Signal>) -> Answer {
+    match signal {
+        Some(signal) => kill_process_group(group, signal),
+        None => test_kill_process_group(group),
+    }
 }
 
 impl Group {
@@ -196,28 +214,54 @@ impl Group {
 
     /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
     /// system can give their numbers to other processes.
+    ///
+    /// Until the command ends, this keeps its own group after `EPERM`. The group can belong to
+    /// another user, for example because the command became root, and signals can reach it again
+    /// later. On macOS, a group without a running process can also give `EPERM`.
+    ///
+    /// The system does not give the number of the group to another group before the command is
+    /// reaped. `command_ended` comes soon after that, or a few seconds later if "ps" is slow.
     pub fn is_alive(&mut self) -> bool {
-        self.ids
-            .retain(|group| match test_kill_process_group(*group) {
+        let (command, ended, system) = (self.command, self.ended, self.system);
+        let mut lost = self.lost;
+        self.ids.retain(|group| {
+            let result = system(*group, None);
+            if *group == command {
+                lost = result.err();
+            }
+            match result {
                 Ok(()) => true,
-                Err(error) => {
-                    if *group == self.command {
-                        self.lost = Some(error);
-                    }
-                    false
-                }
-            });
+                Err(Errno::PERM) => *group == command && !ended,
+                Err(_) => false,
+            }
+        });
+        self.lost = lost;
         !self.ids.is_empty()
     }
 
-    /// The error of the system for the group of the command, after `is_alive` forgot it.
-    pub fn lost(&self) -> Option<io::Error> {
-        self.lost.map(io::Error::from)
+    /// The error of the system if no stop can reach the command now: the system refuses the
+    /// signals for its group, or its group is gone and no process of the job runs.
+    pub fn cannot_stop(&mut self) -> Option<io::Error> {
+        let alive = self.is_alive();
+        let kept = self.ids.contains(&self.command);
+        self.lost.filter(|_| kept || !alive).map(io::Error::from)
+    }
+
+    /// Tells that the command ended. From now on, `is_alive` forgets its group after any error, so
+    /// that the job does not wait for processes of another user.
+    pub fn command_ended(&mut self) {
+        self.ended = true;
+    }
+
+    /// Replaces the system calls for process groups.
+    #[cfg(test)]
+    pub(crate) fn with_system(&mut self, system: SignalGroup) {
+        self.system = system;
     }
 
     fn send(&self, signal: Signal) {
         for group in &self.ids {
-            let _ = kill_process_group(*group, signal);
+            let _ = (self.system)(*group, Some(signal));
         }
     }
 }
@@ -411,7 +455,9 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
         ids: vec![command],
         command,
         lost: None,
+        ended: false,
         told: false,
+        system: signal_group,
     };
     Ok((child, group))
 }
@@ -583,6 +629,33 @@ mod tests {
         let mut command = Command::new("sh");
         let own_group = start_in_background(command.args(["-c", start]), Duration::from_secs(60));
         assert_eq!(own_group, Ok(()));
+    }
+
+    /// The answer of the system for the groups of a user who became root.
+    fn another_user(_: Pid, _: Option<Signal>) -> Answer {
+        Err(Errno::PERM)
+    }
+
+    #[test]
+    fn the_group_of_a_command_of_another_user_stays_until_the_command_ends() {
+        let _guard = crate::test_guard::starts_processes();
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = start(Command::new("sleep").arg("30"), &lock).unwrap();
+        group.with_system(another_user);
+        for _ in 0..3 {
+            assert!(group.is_alive());
+            assert_eq!(
+                group.cannot_stop().unwrap().raw_os_error(),
+                Some(libc::EPERM)
+            );
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        group.command_ended();
+        assert!(
+            !group.is_alive(),
+            "it does not wait for processes of another user"
+        );
     }
 
     #[test]

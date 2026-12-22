@@ -25,9 +25,10 @@ const REMIND: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(60);
 /// After a stop, how often the queue looks for new processes of the job.
 const WATCH: Duration = Duration::from_millis(200);
-/// How long a command can run after this process can no longer signal any of its process groups,
-/// before the user gets a message. The groups are gone, or they belong to another user. In the
-/// normal case, the end of the command arrives almost at once.
+/// How long a command can run after this process can no longer signal it, before the user gets a
+/// message. The system refuses the signals for the group of the command, for example because the
+/// group belongs to another user. Or all groups are gone. In the normal case, the end of the
+/// command arrives almost at once.
 const LOST: Duration = Duration::from_secs(5);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
@@ -170,16 +171,19 @@ fn until_ended(
             Some(since) if !killed => {
                 // A command that handles the stop can still start processes.
                 group.find_children();
-                if !told
-                    && let Some(error) = group.lost()
-                    && !group.is_alive()
-                    && lost.get_or_insert_with(Instant::now).elapsed() >= LOST
-                {
-                    say!(
-                        "cannot stop the command: {}. It can continue to run",
-                        reason(&error)
-                    );
-                    told = true;
+                if !told {
+                    match group.cannot_stop() {
+                        Some(error) if lost.get_or_insert_with(Instant::now).elapsed() >= LOST => {
+                            say!(
+                                "cannot stop the command: {}. It can continue to run",
+                                reason(&error)
+                            );
+                            told = true;
+                        }
+                        Some(_) => {}
+                        // The system can accept the signals again.
+                        None => lost = None,
+                    }
                 }
                 if since.elapsed() >= grace {
                     killed = true;
@@ -196,7 +200,10 @@ fn until_ended(
                 group.find_children();
                 group.stop();
             }
-            Ok(Signal::Ended(status)) => return Ok((status?, stopped.is_some())),
+            Ok(Signal::Ended(status)) => {
+                group.command_ended();
+                return Ok((status?, stopped.is_some()));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(error) => return Err(io::Error::other(error)),
         }
@@ -354,6 +361,54 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    #[test]
+    fn a_stop_reaches_a_command_that_was_of_another_user_for_a_moment() {
+        use rustix::{io::Errno, process::Pid};
+        use std::cell::Cell;
+        thread_local! {
+            static MISSED: Cell<bool> = const { Cell::new(false) };
+        }
+        // As on Linux for a command that runs as root until it missed the stop. `until_ended` sends
+        // each signal on this thread, so the flag can belong to the thread.
+        fn root_for_a_moment(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            if MISSED.get() {
+                return sys::signal_group(group, signal);
+            }
+            MISSED.set(signal == Some(rustix::process::Signal::TERM));
+            Err(Errno::PERM)
+        }
+        let _guard = crate::test_guard::starts_processes();
+        MISSED.set(false);
+        let lock = File::open("/dev/null").unwrap();
+        // Under load, "ps" can use its full limit of 5 seconds more than once before the end by
+        // force. The command must run much longer than that.
+        let (mut child, mut group) = sys::start(Command::new("sleep").arg("60"), &lock).unwrap();
+        group.with_system(root_for_a_moment);
+        let (sender, signals) = mpsc::channel();
+        sender.send(Signal::Stop).unwrap();
+        thread::spawn(move || sender.send(Signal::Ended(child.wait())));
+        let (status, stopped) = until_ended(&mut group, Duration::from_secs(2), &signals).unwrap();
+        // Without the fix, the end by force goes to no process, and "sleep" ends with 0.
+        assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
+        assert!(MISSED.get(), "the system refused the TERM");
+    }
+
+    #[test]
+    fn finish_does_not_wait_for_processes_of_another_user() {
+        let _guard = crate::test_guard::starts_processes();
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = sys::start(&mut Command::new("true"), &lock).unwrap();
+        // As if the command left a process of root in its group.
+        group.with_system(|_, _| Err(rustix::io::Errno::PERM));
+        let (sender, signals) = mpsc::channel();
+        sender.send(Signal::Ended(child.wait())).unwrap();
+        until_ended(&mut group, GRACE, &signals).unwrap();
+        let grace = Duration::from_secs(5);
+        let began = Instant::now();
+        finish(&mut group, grace, &signals);
+        assert!(began.elapsed() < grace);
     }
 
     #[test]
