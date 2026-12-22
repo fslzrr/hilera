@@ -215,10 +215,12 @@ impl Group {
     /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
     /// system can give their numbers to other processes.
     ///
-    /// Until the command ends, this keeps its own group after `EPERM`. The group then belongs to
-    /// another user, for example because the command became root. Signals can reach it again
-    /// later. On macOS, a group without a running process can also give `EPERM`. The system does not give its number to another group before the command is reaped.
-    /// `command_ended` comes soon after that, or a few seconds later if "ps" is slow.
+    /// Until the command ends, this keeps its own group after `EPERM`. The group can belong to
+    /// another user, for example because the command became root, and signals can reach it again
+    /// later. On macOS, a group without a running process can also give `EPERM`.
+    ///
+    /// The system does not give the number of the group to another group before the command is
+    /// reaped. `command_ended` comes soon after that, or a few seconds later if "ps" is slow.
     pub fn is_alive(&mut self) -> bool {
         let (command, ended, system) = (self.command, self.ended, self.system);
         let mut lost = self.lost;
