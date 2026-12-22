@@ -4,8 +4,8 @@
 use std::{env, sync::Arc};
 
 use gpui::{
-    HeadlessAppContext, InputEvent, Modifiers, MouseDownEvent, MouseUpEvent, TestAppContext,
-    VisualTestContext, WindowHandle, px, size,
+    HeadlessAppContext, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 use hilera_core::{
     End, Paths,
@@ -494,4 +494,150 @@ fn the_list_of_finished_jobs_keeps_its_place() {
     let (count, place, _) = list(jobs(7..49));
     assert_eq!((count, place), (42, 0), "a new job is visible at the top");
     assert_eq!(list(Vec::new()).0, 0);
+}
+
+/// A window on a desktop that does not draw a title bar.
+fn open_with_title_bar(cx: &mut TestAppContext) -> &mut VisualTestContext {
+    cx.update(|cx| {
+        Live::set(sample(), cx);
+        start_cancels(cx);
+        crate::set_commands(cx);
+    });
+    let (_, cx) = cx.add_window_view(MainWindow::new);
+    cx.simulate_resize(size(px(1180.), px(860.)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("title-bar"), None, "the desktop draws it");
+    let window = cx.windows()[0];
+    let tiling = gpui::Tiling::default();
+    cx.simulate_window_decorations_change(window, gpui::Decorations::Client { tiling });
+    cx.run_until_parked();
+    cx
+}
+
+/// Sends one event. It returns true if the bar asked the desktop to move the window, to maximize it
+/// or to open its menu, because the test window of GPUI panics then.
+fn asks_desktop(cx: &mut VisualTestContext, event: impl InputEvent) -> bool {
+    let send = std::panic::AssertUnwindSafe(|| cx.simulate_event(event));
+    let Err(panic) = std::panic::catch_unwind(send) else {
+        return false;
+    };
+    let reason = panic.downcast_ref::<&str>().copied();
+    assert_eq!(reason, Some("not implemented"));
+    true
+}
+
+fn press(position: Point<Pixels>, button: MouseButton, click_count: usize) -> MouseDownEvent {
+    MouseDownEvent {
+        position,
+        button,
+        click_count,
+        ..Default::default()
+    }
+}
+
+fn release(position: Point<Pixels>, click_count: usize) -> MouseUpEvent {
+    MouseUpEvent {
+        position,
+        click_count,
+        ..Default::default()
+    }
+}
+
+fn motion(position: Point<Pixels>, pressed_button: Option<MouseButton>) -> MouseMoveEvent {
+    MouseMoveEvent {
+        position,
+        pressed_button,
+        ..Default::default()
+    }
+}
+
+const LEFT: MouseButton = MouseButton::Left;
+
+#[test]
+fn the_window_draws_a_title_bar_only_if_the_desktop_does_not() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    let bar = cx.debug_bounds("title-bar").expect("the window draws it");
+    assert_eq!(bar.origin, point(px(0.), px(0.)));
+    assert_eq!(bar.size.width, px(1180.));
+    let close = cx.debug_bounds("close-window").unwrap();
+    assert!(bar.contains(&close.center()));
+
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "the button closes the window");
+}
+
+#[test]
+fn the_keyboard_reaches_the_close_button_of_the_title_bar() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    cx.simulate_keystrokes("tab");
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+#[test]
+fn a_drag_of_the_title_bar_moves_the_window() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    let bar = cx.debug_bounds("title-bar").unwrap();
+    let start = point(px(200.), bar.bottom() - px(2.));
+    let content = point(px(200.), bar.bottom() + px(20.));
+    assert!(!asks_desktop(cx, press(start, LEFT, 1)));
+    let near = start + point(px(0.), px(4.));
+    assert!(!bar.contains(&near));
+    assert!(!asks_desktop(cx, motion(near, Some(LEFT))), "too short");
+    assert!(asks_desktop(cx, motion(content, Some(LEFT))));
+}
+
+#[test]
+fn only_a_press_on_the_title_bar_starts_a_move() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    let title = point(px(200.), px(18.));
+    let other = point(px(300.), px(18.));
+    let close = cx.debug_bounds("close-window").unwrap().center();
+    // After a release.
+    cx.simulate_click(title, Modifiers::default());
+    assert!(!asks_desktop(cx, motion(other, Some(LEFT))));
+    // After a release that the desktop did not report.
+    assert!(!asks_desktop(cx, press(title, LEFT, 1)));
+    assert!(!asks_desktop(cx, motion(other, None)));
+    assert!(!asks_desktop(cx, motion(title, Some(LEFT))));
+    // From the close button.
+    assert!(!asks_desktop(cx, press(close, LEFT, 1)));
+    assert!(!asks_desktop(cx, motion(other, Some(LEFT))));
+    assert!(!asks_desktop(cx, release(other, 1)));
+    assert!(!asks_desktop(cx, press(close, MouseButton::Right, 1)));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[test]
+fn a_double_click_on_the_title_bar_works_with_an_unsteady_hand() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    let title = point(px(200.), px(18.));
+    let near = title + point(px(2.), px(1.));
+    assert!(!asks_desktop(cx, press(title, LEFT, 1)));
+    assert!(!asks_desktop(cx, motion(near, Some(LEFT))));
+    assert!(!asks_desktop(cx, release(near, 1)));
+    assert!(!asks_desktop(cx, press(near, LEFT, 2)));
+    assert!(!asks_desktop(cx, motion(title, Some(LEFT))));
+    assert!(asks_desktop(cx, release(title, 2)));
+}
+
+#[test]
+fn a_right_click_on_the_title_bar_opens_the_menu_of_the_desktop() {
+    let mut cx = TestAppContext::single();
+    let cx = open_with_title_bar(&mut cx);
+    let title = point(px(200.), px(18.));
+    assert!(asks_desktop(cx, press(title, MouseButton::Right, 1)));
 }

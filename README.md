@@ -41,7 +41,9 @@ The app also has an icon in the tray, which is the menu bar on macOS. Its menu s
 
 To quit the app, click "Quit Hilera" in the menu, or press Command-Q on macOS or Control-Q on Linux in the window. The queue and its jobs then continue.
 
-On some Linux desktops with Wayland, for example GNOME, the window can have no title bar and no close button: use Control-W to close it or Control-Q to quit the app.
+To close the window, press Command-W on macOS or Control-W on Linux.
+
+Some Linux desktops with Wayland, for example GNOME, do not draw a title bar for the window. The app then draws its own title bar, with the name of the app and a close button. To move the window, drag this bar. To maximize the window or to restore its size, double-click the bar. To open the menu of the desktop for the window, right-click the bar. The edges of the window then do not change its size. On GNOME, you can change the size with the Super key and the middle mouse button.
 
 On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon or D-Bus stops while the window is closed, the app opens the window after 10 seconds.
 
