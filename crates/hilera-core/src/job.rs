@@ -370,8 +370,8 @@ mod tests {
         thread_local! {
             static MISSED: Cell<bool> = const { Cell::new(false) };
         }
-        // As on Linux for a command that runs as root until it missed the stop. The test needs no
-        // timing, because `until_ended` sends each signal on this thread.
+        // As on Linux for a command that runs as root until it missed the stop. `until_ended` sends
+        // each signal on this thread, so the flag can belong to the thread.
         fn root_for_a_moment(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
             if MISSED.get() {
                 return sys::signal_group(group, signal);
@@ -382,7 +382,9 @@ mod tests {
         let _guard = crate::test_guard::starts_processes();
         MISSED.set(false);
         let lock = File::open("/dev/null").unwrap();
-        let (mut child, mut group) = sys::start(Command::new("sleep").arg("10"), &lock).unwrap();
+        // Under load, "ps" can use its full limit of 5 seconds more than once before the end by
+        // force. The command must run much longer than that.
+        let (mut child, mut group) = sys::start(Command::new("sleep").arg("60"), &lock).unwrap();
         group.with_system(root_for_a_moment);
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Stop).unwrap();
@@ -391,6 +393,22 @@ mod tests {
         // Without the fix, the end by force goes to no process, and "sleep" ends with 0.
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
         assert!(MISSED.get(), "the system refused the TERM");
+    }
+
+    #[test]
+    fn finish_does_not_wait_for_processes_of_another_user() {
+        let _guard = crate::test_guard::starts_processes();
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = sys::start(&mut Command::new("true"), &lock).unwrap();
+        // As if the command left a process of root in its group.
+        group.with_system(|_, _| Err(rustix::io::Errno::PERM));
+        let (sender, signals) = mpsc::channel();
+        sender.send(Signal::Ended(child.wait())).unwrap();
+        until_ended(&mut group, GRACE, &signals).unwrap();
+        let grace = Duration::from_secs(5);
+        let began = Instant::now();
+        finish(&mut group, grace, &signals);
+        assert!(began.elapsed() < grace);
     }
 
     #[test]
