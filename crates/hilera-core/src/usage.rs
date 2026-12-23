@@ -38,13 +38,23 @@ pub struct Used {
 pub(crate) struct Measurement {
     stop: Sender<()>,
     thread: JoinHandle<Meter>,
+    /// `largest_child` before the command.
+    largest_child: u64,
 }
 
 impl Measurement {
-    pub fn start() -> Self {
-        let mut meter = Meter::new(process::id() as i32, now());
+    /// Call this after the start of the command, but before this process waits for its end. It
+    /// returns `None` if the system has no thread for it, because the job must run in any case.
+    pub fn start() -> Option<Self> {
+        let queue = process::id() as i32;
+        let mut meter = Meter::new(queue, now());
+        // On Linux, a process keeps these values if it starts another program in its own place. So
+        // a script that ends with "exec hilera" gives the values of its earlier commands.
+        meter.received.seen = sys::task_use(queue).map_or(0.0, |queue| queue.ended);
+        meter.settled = -meter.received.seen;
+        let largest_child = sys::largest_child();
         let (stop, stopped) = mpsc::channel();
-        let thread = thread::spawn(move || {
+        let measure = move || {
             let mut rest = FIRST;
             loop {
                 meter.measure();
@@ -53,20 +63,28 @@ impl Measurement {
                 }
                 rest = (rest * 2).min(MEASURE);
             }
-        });
-        Self { stop, thread }
+        };
+        let thread = thread::Builder::new().spawn(measure).ok()?;
+        Some(Self {
+            stop,
+            thread,
+            largest_child,
+        })
     }
 
     /// Call this after this process waited for the end of the command. The system then knows the
-    /// CPU time of all processes of the command, also of those that ended between two measurements.
+    /// CPU time of the processes that ended between two measurements.
     pub fn end(self) -> Option<Used> {
         drop(self.stop);
         let mut meter = self.thread.join().ok()?;
         meter.measure();
+        // A process can start, use much memory and end between two measurements.
+        let largest = sys::largest_child();
+        let is_new = largest > self.largest_child;
+        let peak_memory = meter.peak_memory.max(if is_new { largest } else { 0 });
         Some(Used {
             cpu_time: meter.cpu_time,
-            // A process can start, use much memory and end between two measurements.
-            peak_memory: meter.peak_memory.max(sys::largest_child()),
+            peak_memory,
         })
     }
 }
@@ -81,7 +99,10 @@ pub(crate) struct Meter {
     named: HashSet<String>,
     /// The processes of the last measurement.
     members: HashMap<i32, Member>,
-    /// The CPU time of processes that ended and whose parent does not have it.
+    /// What the queue process got from the child processes that ended.
+    received: Received,
+    /// The CPU time of processes that ended without a parent in the job, minus the time from before
+    /// the job of all processes that ended.
     settled: f64,
     /// Until the last measurement, in seconds.
     pub cpu_time: f64,
@@ -95,10 +116,52 @@ struct Member {
     parent: i32,
     /// It is a process of a simulator.
     is_simulated: bool,
-    /// Its own CPU time and that of its child processes that ended.
-    cpu: f64,
+    /// Its own CPU time.
+    own: f64,
+    /// The CPU time of its child processes that ended.
+    received: Received,
     /// The part of `cpu` from before the job.
     before: f64,
+}
+
+impl Member {
+    fn cpu(&self) -> f64 {
+        self.own + self.received.time()
+    }
+}
+
+/// The CPU time that a process got from its child processes that ended.
+///
+/// The value of the system alone is not enough. It does not have the time of a child process whose
+/// parent did not wait for it or ended before it. And on macOS, it starts again at 0 if the process
+/// starts another program in its own place. So this also adds up the last measurements of the child
+/// processes that ended. The value never falls.
+#[derive(Debug, Clone, Copy, Default)]
+struct Received {
+    /// The last value of the system.
+    system: f64,
+    /// The value at the last measurement, plus what the processes that ended since then had.
+    seen: f64,
+    /// The value from before the system started again at 0.
+    earlier: f64,
+}
+
+impl Received {
+    fn time(&self) -> f64 {
+        self.earlier + self.system.max(self.seen)
+    }
+
+    /// Adds a new value of the system, and the time of the child processes that are gone since the
+    /// last measurement. The system can give the parent their time later, so this must not count it
+    /// again then.
+    fn update(&mut self, system: f64, gone: f64) {
+        self.seen = self.seen.max(self.system) + gone;
+        if system < self.system {
+            self.earlier += self.seen;
+            self.seen = 0.0;
+        }
+        self.system = system;
+    }
 }
 
 impl Meter {
@@ -109,6 +172,7 @@ impl Meter {
             since: (since * 1e6) as u64,
             named: HashSet::new(),
             members: HashMap::new(),
+            received: Received::default(),
             settled: 0.0,
             cpu_time: 0.0,
             memory: 0,
@@ -132,18 +196,25 @@ impl Meter {
         }
         // A process stays in the job if its parent ends before it.
         let old = &self.members;
+        let known: HashMap<_, _> = tasks
+            .iter()
+            .filter_map(|task| Some((task.pid, (task, old.get(&task.pid)?))))
+            .filter(|(_, (task, member))| member.started == task.started)
+            .collect();
+        // The others are below one of these.
+        let known = &known;
         let known = |is_simulated| {
-            tasks.iter().filter(move |task| {
-                let member = old.get(&task.pid);
-                member.is_some_and(|m| m.started == task.started && m.is_simulated == is_simulated)
-            })
+            let tasks = known.values().filter(move |(task, member)| {
+                member.is_simulated == is_simulated && !known.contains_key(&task.parent)
+            });
+            tasks.map(|(task, _)| *task)
         };
         let children = below.get(&self.queue).into_iter().flatten().copied();
         let family = with_children(children.chain(known(false)), &below);
         // Each measurement reads the arguments again, because a process can start another program
         // in its own place. The queue process has the whole command of the job in its arguments.
-        for pid in family.keys().chain([&self.queue]) {
-            if let Some(text) = arguments(*pid) {
+        for pid in family.iter().map(|task| task.pid).chain([self.queue]) {
+            if let Some(text) = arguments(pid) {
                 self.named.extend(device_ids(&text));
             }
         }
@@ -154,80 +225,96 @@ impl Meter {
         let simulators = tasks.iter().filter(is_named).chain(known(true));
         let simulated = with_children(simulators, &below);
 
+        // This reads each parent before its child processes. If a child process ends in this moment,
+        // its time can be missing in the parent, but it cannot be in both.
+        let queue = usage(self.queue);
         self.memory = 0;
         let mut members = HashMap::new();
-        let all = family.into_values().map(|task| (task, false));
-        for (task, is_simulated) in all.chain(simulated.into_values().map(|task| (task, true))) {
+        let all = family.into_iter().map(|task| (task, false));
+        for (task, is_simulated) in all.chain(simulated.into_iter().map(|task| (task, true))) {
             let Some(used) = usage(task.pid) else {
                 continue;
             };
             self.memory += used.memory;
-            let cpu = used.cpu + used.ended;
-            let before = match old.get(&task.pid).filter(|old| old.started == task.started) {
-                Some(old) => old.before,
-                // The simulator was open before the job.
-                None if is_simulated && task.started < self.since => cpu,
-                None => 0.0,
-            };
-            let member = Member {
+            members.insert(task.pid, (task, is_simulated, used));
+        }
+        let is_running = |pid: i32, old: &Member| {
+            let member = members.get(&pid);
+            member.is_some_and(|(task, ..)| task.started == old.started)
+        };
+        // The time of the processes that are gone, for each process that must have it now.
+        let mut gone: HashMap<i32, f64> = HashMap::new();
+        for (pid, old) in &self.members {
+            if is_running(*pid, old) {
+                continue;
+            }
+            // The time of a process also has the part from before the job.
+            self.settled -= old.before;
+            match self.heir(old, is_running) {
+                Some(heir) => *gone.entry(heir).or_default() += old.cpu(),
+                None => self.settled += old.cpu(),
+            }
+        }
+        let gone = |pid| gone.get(&pid).copied().unwrap_or(0.0);
+
+        let mut next = HashMap::new();
+        for (pid, (task, is_simulated, used)) in members {
+            let old = self.members.get(&pid);
+            let old = old.filter(|old| old.started == task.started);
+            let mut member = Member {
                 started: task.started,
                 parent: task.parent,
                 is_simulated,
-                cpu,
-                before,
+                own: used.cpu,
+                received: old.map_or(Received::default(), |old| old.received),
+                before: old.map_or(0.0, |old| old.before),
             };
-            members.insert(task.pid, member);
-        }
-        for (pid, old) in &self.members {
-            if members.get(pid).is_some_and(|m| m.started == old.started) {
-                continue;
+            member.received.update(used.ended, gone(pid));
+            // The simulator was open before the job.
+            if old.is_none() && is_simulated && task.started < self.since {
+                member.before = member.cpu();
             }
-            // The parent now has all the time of the process, also the part from before the job.
-            self.settled -= old.before;
-            if !self.has_heir(old, &members) {
-                self.settled += old.cpu;
-            }
+            next.insert(pid, member);
         }
-        self.members = members;
+        let ended = queue.map_or(self.received.system, |queue| queue.ended);
+        self.received.update(ended, gone(self.queue));
+        self.members = next;
         self.peak_memory = self.peak_memory.max(self.memory);
-        let ended = usage(self.queue).map_or(0.0, |queue| queue.ended);
-        let running: f64 = self.members.values().map(|m| m.cpu - m.before).sum();
-        self.cpu_time = ended + self.settled + running;
+        let running: f64 = self.members.values().map(|m| m.cpu() - m.before).sum();
+        self.cpu_time = self.received.time() + self.settled + running;
     }
 
-    /// Tells if a process that still runs got the CPU time of a process that ended. The time goes
-    /// to the parent. If the parent ended too, the time went on to the parent of the parent.
-    fn has_heir(&self, ended: &Member, members: &HashMap<i32, Member>) -> bool {
-        let mut parent = ended.parent;
+    /// The process that has the CPU time of a process that is gone. The time goes to the parent. If
+    /// the parent is gone too, the time went on to the parent of the parent. `None` if no process of
+    /// the job has it.
+    fn heir(&self, gone: &Member, is_running: impl Fn(i32, &Member) -> bool) -> Option<i32> {
+        let mut parent = gone.parent;
         // A process number can be in use again, so the parents can make a circle.
         for _ in 0..=self.members.len() {
             if parent == self.queue {
-                return true;
+                return Some(parent);
             }
-            let Some(old) = self.members.get(&parent) else {
-                return false;
-            };
-            if members
-                .get(&parent)
-                .is_some_and(|m| m.started == old.started)
-            {
-                return true;
+            let old = self.members.get(&parent)?;
+            if is_running(parent, old) {
+                return Some(parent);
             }
             parent = old.parent;
         }
-        false
+        None
     }
 }
 
-/// These processes and all processes below them.
+/// These processes and all processes below them. Each process comes after its parent.
 fn with_children<'a>(
     tasks: impl Iterator<Item = &'a Task>,
     below: &HashMap<i32, Vec<&'a Task>>,
-) -> HashMap<i32, &'a Task> {
+) -> Vec<&'a Task> {
     let mut open: Vec<_> = tasks.collect();
-    let mut found = HashMap::new();
+    let mut found = Vec::new();
+    let mut pids = HashSet::new();
     while let Some(task) = open.pop() {
-        if found.insert(task.pid, task).is_none() {
+        if pids.insert(task.pid) {
+            found.push(task);
             open.extend(below.get(&task.pid).into_iter().flatten());
         }
     }
@@ -363,6 +450,48 @@ mod tests {
         assert_eq!(measure(&mut meter, &rest).0, 15.0);
         let end = [fake(QUEUE, 1, 0.0, 15.5, "")];
         assert_eq!(measure(&mut meter, &end).0, 15.5);
+    }
+
+    #[test]
+    fn the_time_stays_if_the_parent_does_not_get_it() {
+        let mut meter = meter();
+        let queue = fake(QUEUE, 1, 0.0, 0.0, "");
+        let shell = fake(8, QUEUE, 1.0, 0.0, "");
+        let work = fake(9, 8, 20.0, 0.0, "");
+        assert_eq!(
+            measure(&mut meter, &[queue.clone(), shell.clone(), work]).0,
+            21.0
+        );
+        // The shell never waited for its child process.
+        assert_eq!(measure(&mut meter, &[queue.clone(), shell.clone()]).0, 21.0);
+        // It waits now. The time does not count again.
+        let shell = fake(8, QUEUE, 1.0, 20.5, "");
+        let work = fake(10, 8, 4.0, 0.0, "");
+        assert_eq!(measure(&mut meter, &[queue, shell, work]).0, 25.5);
+        // A stop ended the shell first, and then its child process. The queue got only the time of
+        // the shell.
+        let queue = fake(QUEUE, 1, 0.0, 21.5, "");
+        assert_eq!(measure(&mut meter, &[queue]).0, 25.5);
+    }
+
+    #[test]
+    fn the_time_stays_if_a_process_starts_another_program() {
+        let mut meter = meter();
+        let queue = fake(QUEUE, 1, 0.0, 0.0, "");
+        let table = |ended, work: Option<Fake>| {
+            let mut table = vec![queue.clone(), fake(8, QUEUE, 1.0, ended, "")];
+            table.extend(work);
+            table
+        };
+        let work = |pid, cpu| Some(fake(pid, 8, cpu, 0.0, ""));
+        assert_eq!(measure(&mut meter, &table(3.0, work(9, 5.0))).0, 9.0);
+        // The child process ended, and then macOS set the time of the child processes to 0.
+        assert_eq!(measure(&mut meter, &table(0.0, None)).0, 9.0);
+        // The new program does the same, but no measurement saw a value of the system before.
+        assert_eq!(measure(&mut meter, &table(0.0, work(10, 2.0))).0, 11.0);
+        assert_eq!(measure(&mut meter, &table(0.0, None)).0, 11.0);
+        let end = [fake(QUEUE, 1, 0.0, 1.0, "")];
+        assert_eq!(measure(&mut meter, &end).0, 11.0);
     }
 
     #[test]

@@ -525,6 +525,29 @@ fn the_end_of_a_job_has_the_time_of_all_its_processes() {
 }
 
 #[test]
+fn a_job_keeps_the_time_that_no_parent_got() {
+    let work = "perl -e 'while ((times)[0] < 0.6) {} open F, q(>done); sleep 1'";
+    // On macOS, a process loses the time of its child processes if it starts another program.
+    let exec = format!("{work}; exec sleep 0.1");
+    // The shell ends before its child process.
+    let late = "perl -e '$SIG{TERM} = sub { sleep 1; exit }; while ((times)[0] < 0.6) {} \
+                sleep 1; open F, q(>done); sleep 60'; true";
+    for (script, stops) in [(exec.as_str(), false), (late, true)] {
+        let queue = Queue::new();
+        let job = queue.start(&["a job", "sh", "-c", script]);
+        queue.until_file("done");
+        if stops {
+            send(&job, Signal::TERM);
+            assert_stopped(&queue, job);
+        } else {
+            assert_eq!(code(job), Some(0));
+        }
+        let end = queue.events().pop().unwrap();
+        assert!(end["cpu_time"].as_f64() > Some(0.55), "{script}: {end}");
+    }
+}
+
+#[test]
 fn the_end_of_a_job_moves_old_events_to_another_file() {
     let queue = Queue::new();
     let old = "{\"event\":\"queued\",\"id\":\"0-1.000000-1\",\"t\":1}\n\

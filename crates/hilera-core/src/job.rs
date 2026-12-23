@@ -97,7 +97,7 @@ impl Job {
                     // The next job must have a free computer.
                     finish(&mut group, GRACE, &signals);
                 }
-                used = measurement.end();
+                used = measurement.and_then(Measurement::end);
                 sys::exit_code(status)
             }
             Err(error) => self.cannot_run(&error),
