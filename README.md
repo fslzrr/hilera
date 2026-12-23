@@ -47,7 +47,7 @@ Some Linux desktops with Wayland, for example GNOME, do not draw a title bar for
 
 On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon or D-Bus stops while the window is closed, the app opens the window after 10 seconds.
 
-The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. On Linux, the CPU use of a process is the mean value since its start.
+The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. The CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
 
 The list of finished jobs and the expected times use all jobs of the last 7 days.
 
@@ -111,6 +111,23 @@ More details of the queue:
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
 The code that differs per operating system is in `crates/hilera-core/src/sys`.
+
+## CPU time and memory of a job
+
+The queue process measures its job every 2 seconds, also if the app does not run. At the end of the job, it writes two values to the `ended` event of the log:
+
+- `cpu_time`: the CPU time of the job in seconds. It includes processes that ended between two measurements, because the system adds their time to the parent process. In some cases the parent does not get this time, and the part after the last measurement is missing: if the parent ends first, for example after a cancel, if it does not wait for the process, or if it starts another program with `exec`. For a simulator, this part is always missing. After a cancel, the value also has the time that the queue used to find the child processes of the job.
+- `peak_memory`: the highest measured memory in bytes. A shorter peak of many processes together can be missing. The value is never below the highest resident memory of the largest single child process that ended. On macOS, this is the memory that Activity Monitor shows. On Linux, it is the sum of the resident memory, so memory that processes share counts more than one time.
+
+An event of an older version does not have these fields. An event also does not have them if the command did not start.
+
+macOS starts the processes of a simulator, so they are not child processes of the job. A simulator counts as a part of a job if a process of the job has the device ID of the simulator in its command. For example, `xcodebuild -destination id=<device ID>` and `simctl boot <device ID>` do this. The simulator then counts until the end of the job. If it was open before the job, only the CPU time from the first measurement on counts.
+
+The programs that draw the picture of all simulators, for example `SimRenderServer`, are not a part of one simulator, so they do not count.
+
+This rule also works if other simulators are open. A job that never writes the device ID in a command, for example because it uses `simctl launch booted`, is measured without its simulator. To count it, add the device ID to the command of the job. If a command with the ID runs for less than 2 seconds, the queue can miss it. If two jobs name the same simulator, it counts for both.
+
+Processes of another user, for example of `sudo`, count on macOS only after they end, and only their CPU time.
 
 ## Rust checks
 

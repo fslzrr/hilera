@@ -8,7 +8,7 @@ use gpui::{
     MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 use hilera_core::{
-    End, Paths,
+    End, Paths, Used,
     dashboard::{Active, JobType, JobView, LoadPoint, Outside, Snapshot, Step, Thread, Usage},
     now,
 };
@@ -57,6 +57,11 @@ fn finished(id: usize, start: f64, seconds: f64, code: i64) -> JobView {
         time: start + seconds,
         code: Some(code),
         stopped: code == 143,
+        // Older versions of the tool did not measure it.
+        used: (id % 2 == 1).then_some(Used {
+            cpu_time: 754.0,
+            peak_memory: 6_400_000_000,
+        }),
     });
     job
 }

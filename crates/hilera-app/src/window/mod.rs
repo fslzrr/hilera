@@ -348,6 +348,10 @@ fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -
         )
 }
 
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
 fn time_text(time: f64, format: &str) -> String {
     Timestamp::from_second(time as i64).map_or_else(
         |_| String::new(),

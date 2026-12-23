@@ -477,6 +477,10 @@ fn events_have_the_format_of_the_perl_tool() {
         id.starts_with("1-") && id.ends_with(&format!("-{pid}")),
         "{id}"
     );
+    let end = events[2].as_object_mut().unwrap();
+    assert!(end.remove("cpu_time").unwrap().as_f64().is_some());
+    let memory = end.remove("peak_memory").unwrap();
+    assert!(memory.as_u64() > Some(100_000), "{memory}");
     for event in &mut events {
         let time = event.as_object_mut().unwrap().remove("t").unwrap();
         assert!(time.as_f64().unwrap() > 1.7e9);
@@ -503,6 +507,44 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
+}
+
+#[test]
+fn the_end_of_a_job_has_the_time_of_all_its_processes() {
+    let queue = Queue::new();
+    // Each process ends before or between two measurements. The first one has another parent
+    // process, which waits for it.
+    let work = "perl -e 'while ((times)[0] < 0.3) {}'";
+    let script = format!("({work}; :); {work} & {work}; wait");
+    let out = queue.run(&["a job", "sh", "-c", &script]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let end = queue.events().pop().unwrap();
+    let time = end["cpu_time"].as_f64().unwrap();
+    assert!((0.85..5.0).contains(&time), "{end}");
+    assert!(end["peak_memory"].as_u64() > Some(500_000), "{end}");
+}
+
+#[test]
+fn a_job_keeps_the_time_that_no_parent_got() {
+    let work = "perl -e 'while ((times)[0] < 0.6) {} open F, q(>done); sleep 1'";
+    // On macOS, a process loses the time of its child processes if it starts another program.
+    let exec = format!("{work}; exec sleep 0.1");
+    // The shell ends before its child process.
+    let late = "perl -e '$SIG{TERM} = sub { sleep 1; exit }; while ((times)[0] < 0.6) {} \
+                sleep 1; open F, q(>done); sleep 60'; true";
+    for (script, stops) in [(exec.as_str(), false), (late, true)] {
+        let queue = Queue::new();
+        let job = queue.start(&["a job", "sh", "-c", script]);
+        queue.until_file("done");
+        if stops {
+            send(&job, Signal::TERM);
+            assert_stopped(&queue, job);
+        } else {
+            assert_eq!(code(job), Some(0));
+        }
+        let end = queue.events().pop().unwrap();
+        assert!(end["cpu_time"].as_f64() > Some(0.55), "{script}: {end}");
+    }
 }
 
 #[test]

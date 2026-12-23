@@ -407,6 +407,7 @@ pub(crate) mod tests {
                 time: 9.0,
                 code,
                 stopped,
+                used: None,
             });
             job.outcome()
         };

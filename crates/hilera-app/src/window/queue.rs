@@ -6,7 +6,7 @@ use gpui::{
 };
 use hilera_core::dashboard::{Active, JobView, Snapshot, clock, duration};
 
-use super::{MainWindow, card, details, heading, tag, theme::Theme};
+use super::{MainWindow, card, details, gigabytes, heading, tag, theme::Theme};
 
 impl MainWindow {
     pub(super) fn queue_card(
@@ -85,16 +85,9 @@ impl MainWindow {
                 )
         });
         let usage = active.usage.map(|usage| {
-            let memory = usage.memory as f64 / 1e9;
-            let cpu = usage.cpu.round();
-            let text = format!("{cpu}% CPU (100% is one core), {memory:.1} GB memory");
-            // The processes of a simulator do not belong to the job.
-            let end = if cfg!(target_os = "macos") {
-                ", without simulators"
-            } else {
-                ""
-            };
-            ("Uses", text + end)
+            let (cpu, memory) = (usage.cpu.round(), gigabytes(usage.memory));
+            let text = format!("{cpu}% CPU (100% is one core), {memory} memory");
+            ("Uses", text)
         });
         let is_open = self.open.contains(&job.id);
         let cancel = if active.has_queue {

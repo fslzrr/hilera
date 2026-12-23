@@ -94,6 +94,7 @@ mod tests {
             time: 100.0 + seconds,
             code: Some(code),
             stopped,
+            used: None,
         });
         job
     }

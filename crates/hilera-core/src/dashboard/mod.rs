@@ -29,6 +29,7 @@ use crate::{
     queue::{ActiveJob, ticket_pid, ticket_start},
     reason,
     sys::{self, Process},
+    usage::Meter,
 };
 use lookup::{FINISHED, LIVE, Lookup, Places};
 
@@ -51,7 +52,17 @@ pub struct Dashboard {
     /// when this list changed. The next event of such a job or the end of its process comes soon.
     /// But after a restart of the computer, the process number can belong to another process.
     gap: (Vec<String>, Instant),
+    /// Measures the active job.
+    meter: Option<ActiveMeter>,
     snapshot: Snapshot,
+}
+
+struct ActiveMeter {
+    /// The queue process of the job and the start of the job.
+    job: (i32, f64),
+    meter: Meter,
+    /// The time of the last measurement. Before the first one, it is the start of the job.
+    time: f64,
 }
 
 /// The state of the queue files. If it changes, the jobs changed.
@@ -90,10 +101,10 @@ pub struct Active {
     pub steps: Vec<Step>,
 }
 
-/// What a job and its child processes use.
+/// What a job uses now, with its child processes and its simulators.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Usage {
-    /// 100 is one core.
+    /// 100 is one core. This is the mean value since the measurement before.
     pub cpu: f64,
     /// In bytes.
     pub memory: u64,
@@ -138,6 +149,7 @@ impl Dashboard {
             shown: None,
             active_folder: String::new(),
             gap: (Vec::new(), Instant::now()),
+            meter: None,
             snapshot: Snapshot {
                 cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
                 ..Snapshot::default()
@@ -334,6 +346,7 @@ impl Dashboard {
         let is_good = |point: &LoadPoint| (now - load::SPAN..=now).contains(&point.time);
         self.snapshot.loads.retain(is_good);
 
+        self.measure_active(now);
         // If "ps" fails, the old values stay.
         if let Ok(processes) = sys::processes() {
             self.use_processes(&processes);
@@ -342,6 +355,38 @@ impl Dashboard {
             let since = active.job.started.unwrap_or(active.job.queued);
             active.steps = steps(Path::new(&self.active_folder), since);
         }
+    }
+
+    fn measure_active(&mut self, now: f64) {
+        let Some(active) = &mut self.snapshot.active else {
+            self.meter = None;
+            return;
+        };
+        let since = active.job.started.unwrap_or(active.job.queued);
+        let Some(pid) = active.job.pid.filter(|_| active.has_queue) else {
+            self.meter = None;
+            return;
+        };
+        let job = (pid, since);
+        let old = self.meter.take().filter(|old| old.job == job);
+        let mut active_meter = old.unwrap_or_else(|| ActiveMeter {
+            job,
+            meter: Meter::new(pid, since),
+            time: since,
+        });
+        let meter = &mut active_meter.meter;
+        let before = meter.cpu_time;
+        meter.measure();
+        // The clock can go back, and two measurements can be close to each other.
+        let seconds = (now - active_meter.time).max(0.1);
+        active.usage = Some(Usage {
+            // The time of a process that ends at this moment can be missing until the next
+            // measurement.
+            cpu: (100.0 * (meter.cpu_time - before) / seconds).max(0.0),
+            memory: meter.memory,
+        });
+        active_meter.time = now;
+        self.meter = Some(active_meter);
     }
 
     fn use_processes(&mut self, processes: &[Process]) {
@@ -353,19 +398,6 @@ impl Dashboard {
             .filter(|a| !a.has_queue && !self.active_folder.is_empty())
             .map(|_| PathBuf::from(&self.active_folder));
         let members = active_pid.map_or_else(HashSet::new, |pid| family(processes, pid));
-        if let Some(active) = &mut self.snapshot.active {
-            let members = processes.iter().filter(|p| members.contains(&p.pid));
-            active.usage = members.fold(None, |sum, process| {
-                let sum = sum.unwrap_or(Usage {
-                    cpu: 0.0,
-                    memory: 0,
-                });
-                Some(Usage {
-                    cpu: sum.cpu + process.cpu,
-                    memory: sum.memory + process.memory,
-                })
-            });
-        }
         self.snapshot.outside = processes
             .iter()
             .filter(|process| is_build(&process.command) && !members.contains(&process.pid))
@@ -698,8 +730,6 @@ mod tests {
         Process {
             pid,
             parent,
-            cpu: 50.0,
-            memory: 1000,
             command: command.into(),
         }
     }
@@ -722,8 +752,6 @@ mod tests {
         ];
         test.dashboard.use_processes(&processes);
         let snapshot = test.dashboard.snapshot();
-        let usage = snapshot.active.as_ref().unwrap().usage.unwrap();
-        assert_eq!((usage.cpu, usage.memory), (150.0, 3000));
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
         assert_eq!(outside, [20]);
 
@@ -867,6 +895,27 @@ mod tests {
         let steps: Vec<_> = steps.iter().map(|step| step.name.as_str()).collect();
         assert_eq!(steps, ["lint", "build"]);
         assert_eq!(super::steps(&logs.join("../.."), now() + 60.0), []);
+    }
+
+    #[test]
+    fn measure_shows_what_the_active_job_uses() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        // This process is the queue process of the job, and its child process uses one core.
+        let work = "while ((times)[0] < 60) {}";
+        let mut child = Command::new("perl").args(["-e", work]).spawn().unwrap();
+        let _files = test.active(process::id() as i32, now(), "a job");
+        test.update();
+        test.dashboard.measure();
+        thread::sleep(Duration::from_millis(1500));
+        test.dashboard.measure();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let usage = test.dashboard.snapshot().active.as_ref().unwrap().usage;
+        let usage = usage.unwrap();
+        // The limits are wide, because the computer can be very busy.
+        assert!((0.5..300.0).contains(&usage.cpu), "{usage:?}");
+        assert!(usage.memory > 100_000, "{usage:?}");
     }
 
     #[test]

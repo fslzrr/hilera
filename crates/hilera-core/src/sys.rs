@@ -12,3 +12,5 @@ pub use unix::{
     on_stop, on_wake, only_for_owner, open_files, output, process_exists, processes, replace,
     start, start_in_background, stop, wake,
 };
+#[cfg(unix)]
+pub(crate) use unix::{Task, TaskUse, arguments, largest_child, task_use, tasks};
