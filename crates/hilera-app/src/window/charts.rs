@@ -1,4 +1,4 @@
-//! The load of the last 30 minutes with the jobs that ran, and the jobs of the last 12 hours.
+//! The CPU use of the last 30 minutes with the jobs that ran, and the jobs of the last 12 hours.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -7,7 +7,7 @@ use gpui::{
     TransformationMatrix, Window, canvas, div, fill, point, prelude::*, px, quad, size,
 };
 use hilera_core::dashboard::{
-    JobType, LOAD_SPAN, LoadPoint, Run, Snapshot, describe_load, duration,
+    COMPUTER_SPAN, ComputerPoint, JobType, Run, Snapshot, describe_computer, duration,
 };
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 };
 
 const HALF_DAY: f64 = 12.0 * 3600.0;
-/// The space for the numbers at the left side of the load chart.
+/// The space for the numbers at the left side of the chart of the CPU use.
 const LEFT: f32 = 34.0;
 /// The space for the jobs and the texts below the curve.
 const BELOW: f32 = 52.0;
@@ -54,18 +54,17 @@ impl DayHover {
 }
 
 impl MainWindow {
-    pub(super) fn load_card(
+    pub(super) fn computer_card(
         &self,
         snapshot: &Snapshot,
         now: f64,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (state, numbers) = describe_load(&snapshot.loads, snapshot.cores).unwrap_or_default();
-        let chart = LoadChart {
-            points: snapshot.loads.clone(),
-            cores: snapshot.cores,
-            bars: bars(&snapshot.runs(now - LOAD_SPAN, now)),
+        let (state, numbers) = describe_computer(&snapshot.computer).unwrap_or_default();
+        let chart = CpuChart {
+            points: snapshot.computer.clone(),
+            bars: bars(&snapshot.runs(now - COMPUTER_SPAN, now)),
             now,
             hover: self.hover,
             theme,
@@ -89,7 +88,7 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .id("load")
+                    .id("cpu")
                     .flex_1()
                     .min_h_0()
                     .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
@@ -221,37 +220,38 @@ fn bars(runs: &[Run]) -> Vec<Bar> {
     runs.iter().map(bar).collect()
 }
 
-struct LoadChart {
-    points: Vec<LoadPoint>,
-    cores: usize,
+struct CpuChart {
+    points: Vec<ComputerPoint>,
     bars: Vec<Bar>,
     now: f64,
     hover: Option<Pixels>,
     theme: Theme,
 }
 
-impl LoadChart {
+impl CpuChart {
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let theme = self.theme;
         let (left, right) = (bounds.left() + px(LEFT), bounds.right() - px(4.));
-        let (top, bottom) = (bounds.top() + px(10.), bounds.bottom() - px(BELOW));
+        let (top, bottom) = (bounds.top() + px(26.), bounds.bottom() - px(BELOW));
         if right <= left || bottom <= top {
             return;
         }
-        let top_load = top_load(&self.points, self.cores);
         let x = |time: f64| left + (right - left) * place(time, self.now);
-        let y = |load: f64| bottom - (bottom - top) * (load / top_load).min(1.0) as f32;
+        // The top is all cores.
+        let y = |p: &ComputerPoint| {
+            let share = p.used.busy_cores / p.used.cores.max(1) as f64;
+            bottom - (bottom - top) * share.clamp(0.0, 1.0) as f32
+        };
         let line = |y: Pixels| Bounds::new(point(left, y), size(right - left, px(1.)));
 
         window.paint_quad(fill(line(bottom), theme.line));
         for part in parts(&self.points) {
-            let curve: Vec<_> = part.iter().map(|p| point(x(p.time), y(p.load))).collect();
+            let curve: Vec<_> = part.iter().map(|p| point(x(p.time), y(p))).collect();
             paint_curve(&curve, bottom, theme, window);
         }
         let mut dashes = PathBuilder::stroke(px(1.)).dash_array(&[px(5.), px(4.)]);
-        let room = y(self.cores as f64);
-        dashes.move_to(point(left, room));
-        dashes.line_to(point(right, room));
+        dashes.move_to(point(left, top));
+        dashes.line_to(point(right, top));
         if let Ok(path) = dashes.build() {
             window.paint_path(path, theme.ink);
         }
@@ -267,14 +267,13 @@ impl LoadChart {
             paint_text(text, at, align, false, theme.soft, window, cx);
         };
         let middle = px(8.);
+        if let Some(last) = self.points.last() {
+            let place = point(bounds.left(), top - middle);
+            text(last.used.cores.to_string(), place, TextAlign::Left);
+        }
         text(
-            self.cores.to_string(),
-            point(bounds.left(), room - middle),
-            TextAlign::Left,
-        );
-        text(
-            top_load.to_string(),
-            point(bounds.left(), top - middle),
+            "0".into(),
+            point(bounds.left(), bottom - middle),
             TextAlign::Left,
         );
         let below = bounds.bottom() - px(17.);
@@ -283,13 +282,13 @@ impl LoadChart {
 
         let nearest = match self.hover {
             Some(hover) => self.points.iter().min_by(|a, b| {
-                let distance = |p: &LoadPoint| f32::from(x(p.time) - hover).abs();
+                let distance = |p: &ComputerPoint| f32::from(x(p.time) - hover).abs();
                 distance(a).total_cmp(&distance(b))
             }),
             None => self.points.last(),
         };
         let Some(nearest) = nearest else { return };
-        let dot = point(x(nearest.time), y(nearest.load));
+        let dot = point(x(nearest.time), y(nearest));
         if self.hover.is_some() {
             let line = Bounds::new(point(dot.x, top), size(px(1.), bottom - top));
             window.paint_quad(fill(line, theme.soft));
@@ -302,7 +301,8 @@ impl LoadChart {
             let text = self.hover_text(nearest);
             paint_text(
                 text,
-                point(at, top - middle),
+                // Above the line of all cores.
+                point(at, bounds.top()),
                 align,
                 true,
                 theme.ink,
@@ -322,29 +322,27 @@ impl LoadChart {
         window.paint_quad(circle);
     }
 
-    /// The time, the load and the job at a point.
-    fn hover_text(&self, at: &LoadPoint) -> String {
+    /// The time, the busy cores and the job at a point.
+    fn hover_text(&self, at: &ComputerPoint) -> String {
         let ran = |bar: &&Bar| bar.start <= at.time && (bar.is_active || bar.end >= at.time);
         let job = self.bars.iter().find(ran);
         let job = job.map(|bar| format!(", {}", bar.job_type.label()));
-        let (time, load) = (time_of_day(at.time), at.load.round());
-        format!("{time}, load {load}{}", job.unwrap_or_default())
+        let (time, busy) = (time_of_day(at.time), at.used.busy_cores.round());
+        format!(
+            "{time}, {busy} of {} cores busy{}",
+            at.used.cores,
+            job.unwrap_or_default()
+        )
     }
 }
 
 /// The place of a time in the last 30 minutes, from 0 to 1.
 fn place(time: f64, now: f64) -> f32 {
-    ((time - now + LOAD_SPAN) / LOAD_SPAN).clamp(0.0, 1.0) as f32
-}
-
-/// The load at the top of the chart: a multiple of 10, and at least two times the cores.
-fn top_load(points: &[LoadPoint], cores: usize) -> f64 {
-    let most = points.iter().map(|p| p.load).fold(0.0, f64::max);
-    ((most / 10.0).ceil() * 10.0).max(2.0 * cores as f64)
+    ((time - now + COMPUTER_SPAN) / COMPUTER_SPAN).clamp(0.0, 1.0) as f32
 }
 
 /// The points without a gap between them.
-fn parts(points: &[LoadPoint]) -> impl Iterator<Item = &[LoadPoint]> {
+fn parts(points: &[ComputerPoint]) -> impl Iterator<Item = &[ComputerPoint]> {
     points.chunk_by(|a, b| b.time - a.time <= GAP)
 }
 
@@ -438,22 +436,19 @@ fn paint_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn points(loads: &[(f64, f64)]) -> Vec<LoadPoint> {
-        let point = |&(time, load)| LoadPoint { time, load };
-        loads.iter().map(point).collect()
-    }
-
-    #[test]
-    fn the_top_has_space_for_the_curve() {
-        assert_eq!(top_load(&points(&[(0.0, 3.0)]), 10), 20.0);
-        assert_eq!(top_load(&points(&[(0.0, 3.0), (5.0, 41.0)]), 10), 50.0);
-        assert_eq!(top_load(&[], 4), 8.0);
-    }
+    use hilera_core::{ComputerUse, Memory, Pressure};
 
     #[test]
     fn the_curve_has_a_gap_where_the_computer_slept() {
-        let points = points(&[(0.0, 1.0), (5.0, 1.0), (100.0, 1.0), (105.0, 1.0)]);
+        let used = ComputerUse {
+            cores: 10,
+            busy_cores: 1.0,
+            memory: Memory {
+                pressure: Pressure::Normal,
+                available: 0,
+            },
+        };
+        let points = [0.0, 5.0, 100.0, 105.0].map(|time| ComputerPoint { time, used });
         let lengths: Vec<_> = parts(&points).map(<[_]>::len).collect();
         assert_eq!(lengths, [2, 2]);
     }
@@ -486,7 +481,7 @@ mod tests {
     #[test]
     fn a_time_before_the_chart_is_at_its_left_side() {
         assert_eq!(place(0.0, 5000.0), 0.0);
-        assert_eq!(place(5000.0 - LOAD_SPAN / 2.0, 5000.0), 0.5);
+        assert_eq!(place(5000.0 - COMPUTER_SPAN / 2.0, 5000.0), 0.5);
         assert_eq!(place(5000.0, 5000.0), 1.0);
     }
 }

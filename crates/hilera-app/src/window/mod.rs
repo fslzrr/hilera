@@ -3,7 +3,7 @@
 //! - `queue`: the active job and the waiting jobs
 //! - `cancel`: the button that cancels a job
 //! - `copy`: the buttons that copy a fact of a job
-//! - `charts`: the load of the last 30 minutes and the jobs of the last 12 hours
+//! - `charts`: the CPU use of the last 30 minutes and the jobs of the last 12 hours
 //! - `history`: the finished jobs of the last 7 days
 //! - `title_bar`: the title bar on Linux desktops that do not draw one
 
@@ -40,7 +40,7 @@ pub struct MainWindow {
     font: Option<SharedString>,
     /// The jobs whose details are visible.
     open: Rc<HashSet<String>>,
-    /// The place of the mouse over the load chart, from the left side of the window.
+    /// The place of the mouse over the chart of the CPU use, from the left side of the window.
     hover: Option<Pixels>,
     day: charts::DayHover,
     history: ListState,
@@ -188,7 +188,7 @@ impl Render for MainWindow {
                     .flex()
                     .flex_grow(5.)
                     .flex_basis(px(0.))
-                    // The load chart needs this. The list of finished jobs can be lower.
+                    // The chart of the CPU use needs this. The list of finished jobs can be lower.
                     .min_h(px(310.))
                     .gap_3()
                     .child(
@@ -199,7 +199,7 @@ impl Render for MainWindow {
                             .flex_basis(px(0.))
                             .min_w_0()
                             .gap_3()
-                            .child(self.load_card(&snapshot, now, theme, cx))
+                            .child(self.computer_card(&snapshot, now, theme, cx))
                             .child(self.day_card(&snapshot, now, theme, cx)),
                     )
                     .child(self.queue_card(&snapshot, now, theme, cx)),

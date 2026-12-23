@@ -1,3 +1,4 @@
+mod computer;
 mod tasks;
 
 use std::{
@@ -21,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+pub use computer::computer;
 pub use tasks::{Task, TaskUse, arguments, largest_child, task_use, tasks};
 
 use crate::{reason, say};
@@ -445,14 +447,6 @@ fn parse_lsof(text: &str) -> OpenFiles {
     files
 }
 
-/// The load of the computer: the mean number of tasks that run or wait, over about one minute.
-pub fn load() -> Option<f64> {
-    let mut loads = [0.0];
-    // SAFETY: the function writes one number at most, and the array has the place for it.
-    let count = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
-    (count == 1).then_some(loads[0])
-}
-
 /// The process groups of all child processes of the groups in `known`, also of the children of their
 /// children. Each line of `table` has the numbers of a process, its parent and its group.
 fn groups_below(table: &str, known: &[i32]) -> BTreeSet<i32> {
@@ -740,11 +734,6 @@ mod tests {
         });
         group.stop();
         group.kill();
-    }
-
-    #[test]
-    fn the_load_is_known() {
-        assert!(load().unwrap() >= 0.0);
     }
 
     #[test]

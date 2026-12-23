@@ -1,9 +1,9 @@
-//! The facts that the window of the app shows: the jobs, the load of the computer and the builds
+//! The facts that the window of the app shows: the jobs, the use of the computer and the builds
 //! outside the queue. This only reads. It has no code for a window.
 
+mod computer;
 mod estimate;
 mod job;
-mod load;
 mod lookup;
 mod text;
 
@@ -12,19 +12,18 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+pub use computer::{ComputerPoint, SPAN as COMPUTER_SPAN, describe as describe_computer};
 pub use estimate::Schedule;
 #[cfg(test)]
 pub(crate) use job::tests::view as sample_job;
 pub use job::{JobType, JobView, Outcome, Thread};
-pub use load::{LoadPoint, SPAN as LOAD_SPAN, describe as describe_load};
 pub use text::{clock, duration};
 
 use crate::{
-    History, LoggedJob, Paths, Queue,
+    ComputerMeter, History, LoggedJob, Paths, Queue,
     events::now,
     queue::{ActiveJob, ticket_pid, ticket_start},
     reason,
@@ -39,7 +38,8 @@ const KEEP: f64 = 7.0 * 86_400.0;
 /// thread and the branch of a folder can change without a change of the queue.
 const MAX_AGE: Duration = Duration::from_secs(60);
 
-/// Collects the facts. Keep this value, because it has the log, the titles and the load.
+/// Collects the facts. Keep this value, because it has the log, the titles and the use of
+/// the computer.
 pub struct Dashboard {
     queue: Queue,
     history: History,
@@ -52,6 +52,7 @@ pub struct Dashboard {
     /// when this list changed. The next event of such a job or the end of its process comes soon.
     /// But after a restart of the computer, the process number can belong to another process.
     gap: (Vec<String>, Instant),
+    computer: ComputerMeter,
     /// Measures the active job.
     meter: Option<ActiveMeter>,
     snapshot: Snapshot,
@@ -83,9 +84,9 @@ pub struct Snapshot {
     pub finished: Arc<Vec<JobView>>,
     /// The builds that run outside the queue.
     pub outside: Vec<Outside>,
-    /// The load of the last 30 minutes, from old to new. It starts with the first measurement.
-    pub loads: Vec<LoadPoint>,
-    pub cores: usize,
+    /// The use of the computer in the last 30 minutes, from old to new. It starts with the first
+    /// measurement.
+    pub computer: Vec<ComputerPoint>,
     /// Why the event log cannot be read. The active and waiting jobs are still right, but facts can
     /// be missing.
     pub log_error: Option<String>,
@@ -149,11 +150,9 @@ impl Dashboard {
             shown: None,
             active_folder: String::new(),
             gap: (Vec::new(), Instant::now()),
+            computer: ComputerMeter::new(),
             meter: None,
-            snapshot: Snapshot {
-                cores: thread::available_parallelism().map_or(1, |cores| cores.get()),
-                ..Snapshot::default()
-            },
+            snapshot: Snapshot::default(),
         }
     }
 
@@ -335,16 +334,19 @@ impl Dashboard {
         }
     }
 
-    /// Measures the load, what the active job uses, its steps, and the builds outside the queue. No
-    /// file tells about a change of these, so call it every few seconds.
+    /// Measures the use of the computer, what the active job uses, its steps, and the builds
+    /// outside the queue. No file tells about a change of these, so call it every few seconds.
     pub fn measure(&mut self) {
+        // This can wait for a moment, so it comes before the time.
+        let used = self.computer.measure();
         let now = now();
-        if let Some(load) = sys::load() {
-            self.snapshot.loads.push(LoadPoint { time: now, load });
+        if let Some(used) = used {
+            let point = ComputerPoint { time: now, used };
+            self.snapshot.computer.push(point);
         }
         // After a change of the clock, a point can be in the future.
-        let is_good = |point: &LoadPoint| (now - load::SPAN..=now).contains(&point.time);
-        self.snapshot.loads.retain(is_good);
+        let is_good = |point: &ComputerPoint| (now - COMPUTER_SPAN..=now).contains(&point.time);
+        self.snapshot.computer.retain(is_good);
 
         self.measure_active(now);
         // If "ps" fails, the old values stay.
@@ -538,6 +540,7 @@ mod tests {
         fs::File,
         io::Write,
         process::{self, Command},
+        thread,
     };
     use tempfile::TempDir;
 
@@ -860,22 +863,23 @@ mod tests {
     }
 
     #[test]
-    fn the_load_has_only_the_last_30_minutes() {
+    fn the_use_of_the_computer_has_only_the_last_30_minutes() {
         let _guard = crate::test_guard::starts_processes();
         let mut test = Test::new();
         let time = now();
         // The clock went back, so the first point is in the future.
-        let times = [time + 99.0, time - LOAD_SPAN - 9.0, time - 60.0];
-        let points = times.map(|time| LoadPoint { time, load: 1.0 });
-        test.dashboard.snapshot.loads = points.into();
+        let times = [time + 99.0, time - COMPUTER_SPAN - 9.0, time - 60.0];
+        let used = ComputerMeter::new().measure().unwrap();
+        let points = times.map(|time| ComputerPoint { time, used });
+        test.dashboard.snapshot.computer = points.into();
         test.dashboard.measure();
-        let loads = &test.dashboard.snapshot().loads;
-        assert_eq!(loads.len(), 2);
-        assert_eq!(loads[0], points[2]);
+        let kept = &test.dashboard.snapshot().computer;
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0], points[2]);
     }
 
     #[test]
-    fn measure_adds_the_load_and_the_steps() {
+    fn measure_adds_the_use_of_the_computer_and_the_steps() {
         let _guard = crate::test_guard::starts_processes();
         let mut test = Test::new();
         let logs = test.dir.path().join("home/work/.tmp/check");
@@ -890,7 +894,7 @@ mod tests {
         test.update();
         test.dashboard.measure();
         let snapshot = test.dashboard.snapshot();
-        assert_eq!(snapshot.loads.len(), 1);
+        assert_eq!(snapshot.computer.len(), 1);
         let steps = &snapshot.active.as_ref().unwrap().steps;
         let steps: Vec<_> = steps.iter().map(|step| step.name.as_str()).collect();
         assert_eq!(steps, ["lint", "build"]);
@@ -929,7 +933,7 @@ mod tests {
         test.log(json!({"event": "started", "id": "lost", "t": time - 50.0}));
         let _files = test.active(7, time - 9.0, "active");
         let snapshot = test.update();
-        let runs = snapshot.runs(time - LOAD_SPAN, time);
+        let runs = snapshot.runs(time - COMPUTER_SPAN, time);
         let runs: Vec<_> = runs
             .iter()
             .map(|r| (r.job.name.as_str(), r.is_active))

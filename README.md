@@ -31,7 +31,7 @@ The command `hilera app` does the same, but it runs until you quit the app, and 
 
 On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
-The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the load of the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
+The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the CPU use of the computer in the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
 To copy the branch, the folder or the command of a job, click "Copy" beside it. The button then shows "Copied" for 2 seconds. The window shows your home folder as "~", but the copy has the full path. A copied command also has quotes where a shell needs them, so that you can paste it into a terminal. These buttons always accept a click, also when the list moves, because a wrong copy changes no job. On Linux, a copied text can be gone after you quit the app.
 
@@ -47,7 +47,15 @@ Some Linux desktops with Wayland, for example GNOME, do not draw a title bar for
 
 On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon or D-Bus stops while the window is closed, the app opens the window after 10 seconds.
 
-The window shows a change of the queue immediately. Every 5 seconds, it measures the load, the CPU use and the memory of the active job, and looks for builds outside the queue. The load starts when the app starts. The CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
+The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active job, and looks for builds outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
+
+The text above the chart describes the last measurement of the computer:
+
+- "The computer has room": 10% of the CPU cores or more are free, and the memory is sufficient.
+- "The computer is busy": less than 10% of the cores are free, or the memory is low.
+- "The computer is overloaded": the memory is very low.
+
+On macOS, the system itself tells if the memory is low or very low. On Linux, the memory is low if some tasks waited for memory in 10% of the last 10 seconds. It is very low if all tasks waited at the same time for that long. If a Linux system does not measure these waits, the limits are 10% and 5% of available memory.
 
 The list of finished jobs and the expected times use all jobs of the last 7 days.
 
