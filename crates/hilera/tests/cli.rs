@@ -1353,7 +1353,19 @@ fn the_cores_that_the_caller_set_stay() {
     let out = run("HILERA_CORES", "0");
     assert_eq!(stdout(&out), format!("{all} none\n"));
     let text = "hilera: ignores HILERA_CORES=0. Use a number above 0\n";
-    assert!(stderr(&out).starts_with(text), "before the wait");
+    assert!(stderr(&out).starts_with(text), "{}", stderr(&out));
+
+    // The user sees the message before the wait, and not only when the job starts.
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let mut command = queue.command(&["next", "true"]);
+    let next = command.env("HILERA_CORES", "0").spawn().unwrap();
+    until("it waits", || queue.status().contains("waiting 1: next"));
+    some_polls();
+    queue.finish("long", long);
+    let out = next.wait_with_output().unwrap();
+    let text = format!("{text}hilera: \"next\" waits. ");
+    assert!(stderr(&out).starts_with(&text), "{}", stderr(&out));
 }
 
 #[test]
@@ -1382,6 +1394,8 @@ fn cargo_uses_the_cores_of_the_job_without_a_change_of_the_command() {
     let build = |cores: Option<&str>| {
         let mut command = queue.command(&["--short", "build", env!("CARGO"), "build"]);
         command.env("CARGO_TARGET_DIR", queue.path("target"));
+        // The configuration file of the user can have a number of jobs too.
+        command.env("CARGO_HOME", queue.path("cargo-home"));
         command.envs(cores.map(|cores| ("CARGO_BUILD_JOBS", cores)));
         let out = command.output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
