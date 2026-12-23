@@ -1,6 +1,6 @@
 //! The content of the main window.
 //!
-//! - `queue`: the active job and the waiting jobs
+//! - `queue`: the active jobs and the waiting jobs
 //! - `cancel`: the button that cancels a job
 //! - `copy`: the buttons that copy a fact of a job
 //! - `charts`: the CPU use of the last 30 minutes and the jobs of the last 12 hours
@@ -224,7 +224,7 @@ fn desktop_font(cx: &App) -> Option<SharedString> {
 
 fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
     let waiting = snapshot.waiting.len();
-    let text = if snapshot.active.is_none() && waiting == 0 {
+    let text = if snapshot.active.is_empty() && waiting == 0 {
         "No job runs or waits".to_string()
     } else {
         let free = snapshot.schedule(now).free;

@@ -8,9 +8,9 @@ mod unix;
 pub(crate) use unix::{Answer, System, signal_group};
 #[cfg(unix)]
 pub use unix::{
-    FileId, Group, OpenFiles, Process, can_run, exit_code, file_id, is_own, is_ready, on_stop,
-    on_wake, only_for_owner, open_files, output, process_exists, processes, replace, start,
-    start_in_background, stop, wake,
+    FileId, Group, OpenFiles, Process, can_run, exit_code, file_id, is_own, is_ready, keep_open,
+    on_stop, on_wake, only_for_owner, open_files, output, process_exists, processes, replace,
+    start, start_in_background, stop, wake,
 };
 #[cfg(unix)]
 pub(crate) use unix::{Task, TaskUse, arguments, computer, largest_child, task_use, tasks};

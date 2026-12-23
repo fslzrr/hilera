@@ -1,4 +1,4 @@
-//! The card with the active job and the waiting jobs.
+//! The card with the active jobs and the waiting jobs.
 
 use gpui::{
     Context, Div, FontWeight, IntoElement, Role, SharedString, Stateful, Window, div, prelude::*,
@@ -16,10 +16,12 @@ impl MainWindow {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active = match &snapshot.active {
-            Some(active) => self.active_job(active, now, theme, cx).into_any_element(),
-            None => no_active_job(snapshot, now, theme).into_any_element(),
-        };
+        let active: Vec<_> = snapshot
+            .active
+            .iter()
+            .map(|active| self.active_job(active, now, theme, cx).into_any_element())
+            .collect();
+        let is_idle = active.is_empty();
         let starts = snapshot.schedule(now).starts;
         let rows = snapshot.waiting.iter().zip(starts).enumerate();
         let rows: Vec<_> = rows
@@ -38,7 +40,10 @@ impl MainWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(active)
+                    .children(active)
+                    .when(is_idle, |this| {
+                        this.child(no_active_job(snapshot, now, theme))
+                    })
                     .child(div().px_4().children(rows).when(is_empty, |this| {
                         let text = div().py_3().text_color(theme.soft);
                         this.child(text.child("No job waits."))
@@ -102,6 +107,9 @@ impl MainWindow {
             .px_4()
             .py_3()
             .bg(theme.tint)
+            .when(active.is_beside, |this| {
+                this.border_t_1().border_color(theme.line)
+            })
             .child(self.button("▶", theme.signal, job, time, true, theme, cx))
             .children(bar)
             .children((!active.steps.is_empty()).then(|| steps(active, now, theme)))

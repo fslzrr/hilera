@@ -1,18 +1,47 @@
 # hilera
 
-`hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
+`hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time, and one short job can run beside it if the computer has room. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
 
 ## Use
 
 ```sh
 hilera "<ticket and purpose>" <command> [arguments]
 hilera --low "<job>" <command>   # goes after the normal jobs
-hilera status                    # shows the active job and the waiting jobs
+hilera --short "<job>" <command>      # can run beside the active job
+hilera --exclusive "<job>" <command>  # runs alone, for example to measure time
+hilera status                    # shows the active jobs and the waiting jobs
 hilera cancel "<job>"            # stops a waiting or active job
 hilera dashboard                 # opens a window that shows the queue
 ```
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
+
+## Short and exclusive jobs
+
+A short job does not wait for a long job if the computer has room for both. One short job at most runs beside the active job. The queue knows in two ways that a job is short:
+
+- From earlier runs: at least 2 of the last 5 runs of the same job passed, and none of these 5 runs took more than 60 seconds. A failed or canceled run that took longer counts too.
+- From the option `--short`. The queue ignores this option if the last run of the same job took more than 2 minutes. The job then shows a message.
+
+Two jobs are the same if they run in the same folder and have the same command, or the same name and the same script or tool. The queue uses only the jobs in the log.
+
+A short job starts beside the active job if all of these are true:
+
+- The active job runs for 10 seconds or more, because the start of a build uses few cores.
+- 25% of the CPU cores or more were free for the last 2 seconds.
+- The memory pressure is normal, and 2 GB of memory or more are available. If an earlier run of the short job used more than 2 GB, that much must be available.
+
+If more than one short job waits, they start in the order of the queue. A short job does not delay the next long job: when the active job ends, the next job starts, also if the short job still runs. A short job can still make the other job slower.
+
+The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes, no new job starts beside it, and the next job waits until it ends. Its run time counts for the next estimate.
+
+An exclusive job always runs alone. It waits until all active jobs end, and no other job starts before it ends. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
+
+To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
+
+- `auto`: the rule above. This is the default.
+- `always`: a short job does not measure the computer before it starts.
+- `never`: a job never starts beside another one. A short job of another caller can still start beside it.
 
 ## Files
 
@@ -31,13 +60,13 @@ The command `hilera app` does the same, but it runs until you quit the app, and 
 
 On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
-The window shows the active job, the waiting jobs, the finished jobs of the last 7 days and the CPU use of the computer in the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
+The window shows the active jobs, the waiting jobs, the finished jobs of the last 7 days and the CPU use of the computer in the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
 
 To copy the branch, the folder or the command of a job, click "Copy" beside it. The button then shows "Copied" for 2 seconds. The window shows your home folder as "~", but the copy has the full path. A copied command also has quotes where a shell needs them, so that you can paste it into a terminal. These buttons always accept a click, also when the list moves, because a wrong copy changes no job. On Linux, a copied text can be gone after you quit the app.
 
 To cancel an active or waiting job, click the job and then click "Cancel Job". If the job is active, the window asks you first. The app does not wait for the end of the job, so you can continue to use the window. When the list moves, the buttons that cancel a job ignore the mouse for 0.7 seconds, so that you cannot cancel a wrong job. Each click in this time starts the 0.7 seconds again.
 
-The app also has an icon in the tray, which is the menu bar on macOS. Its menu shows the active job, the time that this job still needs, and the number of waiting jobs. If you close the window, the app continues to run. To open the window again, click "Open Window" in the menu of the icon. On macOS, you can also click the app in the Dock.
+The app also has an icon in the tray, which is the menu bar on macOS. Its menu shows each active job, the time that this job still needs, and the number of waiting jobs. If you close the window, the app continues to run. To open the window again, click "Open Window" in the menu of the icon. On macOS, you can also click the app in the Dock.
 
 To quit the app, click "Quit Hilera" in the menu, or press Command-Q on macOS or Control-Q on Linux in the window. The queue and its jobs then continue.
 
@@ -47,7 +76,9 @@ Some Linux desktops with Wayland, for example GNOME, do not draw a title bar for
 
 On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon or D-Bus stops while the window is closed, the app opens the window after 10 seconds.
 
-The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active job, and looks for builds outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
+The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active jobs, and looks for builds outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
+
+If a job ran beside another one, its bar in the charts is on top of the lower half of the other bar. The expected starts do not include that a short job can start earlier.
 
 The text above the chart describes the last measurement of the computer:
 
@@ -71,7 +102,7 @@ cp target/release/hilera hilera.new
 mv hilera.new hilera
 ```
 
-The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. A pull of the repository does not update `hilera`.
+The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. They cannot show or cancel a job that runs beside another one, and they never start one. A pull of the repository does not update `hilera`.
 
 On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
 
@@ -95,7 +126,7 @@ The queue runs the waiting jobs in this order:
 2. Other normal jobs, in the order in which they came.
 3. Other low jobs, in the order in which they came.
 
-A wait can still be longer than 20 minutes. A job never interrupts the active job, and other jobs that waited 20 minutes can be before it. `status` and the window show the waiting jobs in this order.
+A wait can still be longer than 20 minutes. A job never interrupts an active job, and other jobs that waited 20 minutes can be before it. `status` and the window show the waiting jobs in this order. A short job that starts beside the active job does not wait for the jobs before it.
 
 The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
 
@@ -114,10 +145,10 @@ More details of the queue:
 
 - Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job. The queue does not read scripts: if the interpreter in the `#!` line is missing, the job fails only after the wait.
 - If a command still runs 60 seconds after a stop signal, the queue ends it by force. If the system refuses this, for example because the command became root, the queue tries again when the system accepts signals for the command. Child processes that still run after the command ends get 60 more seconds.
-- `cancel` cannot be the name of a job, unless `--low` comes before it.
+- `cancel` cannot be the name of a job, unless an option such as `--low` comes before it.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
-- After `kill -9` of the active queue process, the next job waits until the old command and its child processes end. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
+- After `kill -9` of an active queue process, its command and the child processes keep the place of the job until they end. The next job for that place waits. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. For a job that ran beside another one, the file is `beside-lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
 The code that differs per operating system is in `crates/hilera-core/src/sys`.
@@ -129,7 +160,9 @@ The queue process measures its job every 2 seconds, also if the app does not run
 - `cpu_time`: the CPU time of the job in seconds. It includes processes that ended between two measurements, because the system adds their time to the parent process. In some cases the parent does not get this time, and the part after the last measurement is missing: if the parent ends first, for example after a cancel, if it does not wait for the process, or if it starts another program with `exec`. For a simulator, this part is always missing. After a cancel, the value also has the time that the queue used to find the child processes of the job.
 - `peak_memory`: the highest measured memory in bytes. A shorter peak of many processes together can be missing. The value is never below the highest resident memory of the largest single child process that ended. On macOS, this is the memory that Activity Monitor shows. On Linux, it is the sum of the resident memory, so memory that processes share counts more than one time.
 
-An event of an older version does not have these fields. An event also does not have them if the command did not start.
+In the log, the `queued` event has `short` or `exclusive` with the value 1 for such a job. The `started` event has `beside` with the value 1 if the job started beside another one.
+
+An event of an older version does not have `cpu_time` and `peak_memory`. An event also does not have them if the command did not start.
 
 macOS starts the processes of a simulator, so they are not child processes of the job. A simulator counts as a part of a job if a process of the job has the device ID of the simulator in its command. For example, `xcodebuild -destination id=<device ID>` and `simctl boot <device ID>` do this. The simulator then counts until the end of the job. If it was open before the job, only the CPU time from the first measurement on counts.
 
@@ -157,12 +190,12 @@ A test draws the window with sample facts. To see the picture on macOS, set `HIL
 
 | Variable | Default | Content |
 | --- | --- | --- |
-| `HILERA_DIR` | `~/Library/Application Support/hilera/queue` | tickets, locks, active job and number of the app process |
+| `HILERA_DIR` | `~/Library/Application Support/hilera/queue` | tickets, locks, active jobs and number of the app process |
 | `HILERA_LOG` | `~/Library/Application Support/hilera/events.jsonl` | events of all jobs, for the history |
 
 On Linux, the data folder is `~/.local/state/hilera`. If `$XDG_STATE_HOME` is set, it replaces `~/.local/state`.
 
-If you change `HILERA_DIR` while jobs run, two jobs can run at the same time. Each user has a separate queue. The variable `HOME` selects the queue. If a script or `sudo` changes `HOME`, its jobs use another queue.
+If you change `HILERA_DIR` while jobs run, two long jobs can run at the same time. Each user has a separate queue. The variable `HOME` selects the queue. If a script or `sudo` changes `HOME`, its jobs use another queue.
 
 An agent in a sandbox needs permission to write to `~/Library/Application Support/hilera`. Without it, the job fails immediately with the message "cannot write to" and the folder. On 2026-12-19, all agents that used this queue ran without a sandbox.
 

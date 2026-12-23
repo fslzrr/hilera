@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
-use super::{JobType, JobView};
+use super::{Active, JobType, JobView};
+use crate::beside::SHORT;
 
 /// The number of earlier runs that an estimate usually needs.
 const MIN_RUNS: usize = 3;
@@ -63,29 +64,42 @@ pub struct Schedule {
     pub free: Option<f64>,
 }
 
-pub(super) fn schedule(active: Option<&JobView>, waiting: &[JobView], now: f64) -> Schedule {
-    let mut next = match active {
-        Some(job) => job
-            .expected
-            .zip(job.started)
-            .map(|(time, started)| (time - (now - started)).max(0.0)),
-        None => Some(0.0),
-    };
+/// This does not know which short jobs will run beside other ones. They start earlier, so the real
+/// times are usually earlier too.
+pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Schedule {
+    let mut next = Some(0.0);
+    // When the job that runs beside the main place is over.
+    let mut beside: f64 = 0.0;
+    for active in active {
+        let left = |time: f64| (time - (now - active.job.started.unwrap_or(now))).max(0.0);
+        if active.is_beside {
+            beside = left(active.job.expected.unwrap_or(SHORT.as_secs_f64()));
+        } else {
+            next = active.job.expected.map(left);
+        }
+    }
     let starts = waiting
         .iter()
         .map(|job| {
+            if job.exclusive {
+                next = next.map(|next| next.max(beside));
+            }
             let start = next;
             next = next.zip(job.expected).map(|(start, time)| start + time);
             start
         })
         .collect();
-    Schedule { starts, free: next }
+    Schedule {
+        starts,
+        free: next.map(|next| next.max(beside)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{End, dashboard::job::tests::view};
+    use std::slice;
 
     fn ran(name: &str, seconds: f64, code: i64, stopped: bool) -> JobView {
         let mut job = view(name);
@@ -158,26 +172,49 @@ mod tests {
         }
     }
 
+    fn active(job: JobView, is_beside: bool) -> Active {
+        Active {
+            job,
+            is_beside,
+            has_queue: true,
+            usage: None,
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_an_exclusive_job_waits_for_the_job_in_the_second_place() {
+        let short = active(job(Some(100.0), Some(50.0)), true);
+        let mut waiting = [job(None, Some(10.0)), job(None, Some(10.0))];
+        let plan = schedule(slice::from_ref(&short), &waiting, 100.0);
+        assert_eq!(plan.starts, [Some(0.0), Some(10.0)]);
+        assert_eq!(plan.free, Some(50.0));
+        waiting[1].exclusive = true;
+        let plan = schedule(&[short], &waiting, 100.0);
+        assert_eq!(plan.starts, [Some(0.0), Some(50.0)]);
+        assert_eq!(plan.free, Some(60.0));
+    }
+
     #[test]
     fn each_start_follows_the_jobs_before_it() {
-        let active = job(Some(100.0), Some(60.0));
+        let active = active(job(Some(100.0), Some(60.0)), false);
         let waiting = [10.0, 20.0].map(|time| job(None, Some(time)));
-        let plan = schedule(Some(&active), &waiting, 140.0);
+        let plan = schedule(slice::from_ref(&active), &waiting, 140.0);
         assert_eq!(plan.starts, [Some(20.0), Some(30.0)]);
         assert_eq!(plan.free, Some(50.0));
         // The active job takes longer than usual.
-        let plan = schedule(Some(&active), &waiting, 500.0);
+        let plan = schedule(&[active], &waiting, 500.0);
         assert_eq!(plan.starts, [Some(0.0), Some(10.0)]);
-        assert_eq!(schedule(None, &[], 0.0).free, Some(0.0));
+        assert_eq!(schedule(&[], &[], 0.0).free, Some(0.0));
     }
 
     #[test]
     fn a_job_without_an_expected_time_hides_the_later_starts() {
         let waiting = [Some(10.0), None, Some(20.0)].map(|time| job(None, time));
-        let plan = schedule(None, &waiting, 0.0);
+        let plan = schedule(&[], &waiting, 0.0);
         assert_eq!(plan.starts, [Some(0.0), Some(10.0), None]);
         assert_eq!(plan.free, None);
-        let active = job(Some(1.0), None);
-        assert_eq!(schedule(Some(&active), &waiting, 5.0).starts, [None; 3]);
+        let active = active(job(Some(1.0), None), false);
+        assert_eq!(schedule(&[active], &waiting, 5.0).starts, [None; 3]);
     }
 }

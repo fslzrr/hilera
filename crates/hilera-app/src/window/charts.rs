@@ -46,9 +46,12 @@ impl DayHover {
             let (start, end) = ((run.start - from) * second, (run.end - from) * second);
             (start - mouse).max(mouse - end).max(0.0)
         };
-        let nearest = runs
-            .iter()
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let nearest = runs.iter().min_by(|a, b| {
+            // The bar of a short job can be on top of the bar of a long one.
+            let length = |run: &Run| run.end - run.start;
+            let by_length = length(a).total_cmp(&length(b));
+            distance(a).total_cmp(&distance(b)).then(by_length)
+        })?;
         (distance(nearest) <= f64::from(REACH)).then_some(nearest)
     }
 }
@@ -123,7 +126,7 @@ impl MainWindow {
     ) -> Div {
         let from = now - HALF_DAY;
         let runs = snapshot.runs(from, now);
-        let busy: f64 = runs.iter().map(|run| run.end - run.start.max(from)).sum();
+        let busy = busy(&runs, from);
         let jobs = if runs.len() == 1 { "job" } else { "jobs" };
         let text = format!("{} {jobs}, busy {}", runs.len(), duration(busy));
         let label = self.day.run(&runs, from).map(|run| {
@@ -162,8 +165,14 @@ impl MainWindow {
                         _ => theme.idle,
                     };
                     let origin = bounds.origin + point(left, px(0.));
-                    let bounds = Bounds::new(origin, size(length, bounds.size.height));
-                    window.paint_quad(fill(bounds, color));
+                    let place = Bounds::new(origin, size(length, bounds.size.height));
+                    if bar.is_beside {
+                        let (gap, bar) = lower_half(place);
+                        window.paint_quad(fill(gap, theme.background));
+                        window.paint_quad(fill(bar, color));
+                    } else {
+                        window.paint_quad(fill(place, color));
+                    }
                 }
             },
         );
@@ -207,17 +216,55 @@ struct Bar {
     job_type: JobType,
     is_active: bool,
     is_bad: bool,
+    /// Another job already ran when this one started. The bar is then on top of the other one.
+    is_beside: bool,
 }
 
+/// The bars in the order in which the chart draws them: the bars that are on top come last.
 fn bars(runs: &[Run]) -> Vec<Bar> {
-    let bar = |run: &Run| Bar {
-        start: run.start,
-        end: run.end,
-        job_type: run.job.job_type,
-        is_active: run.is_active,
-        is_bad: !run.is_active && run.job.outcome().is_bad(),
+    let mut runs: Vec<_> = runs.iter().collect();
+    runs.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut main_end = f64::MIN;
+    let bar = |run: &Run| {
+        let is_beside = run.start < main_end;
+        if !is_beside {
+            main_end = run.end;
+        }
+        Bar {
+            start: run.start,
+            end: run.end,
+            job_type: run.job.job_type,
+            is_active: run.is_active,
+            is_bad: !run.is_active && run.job.outcome().is_bad(),
+            is_beside,
+        }
     };
-    runs.iter().map(bar).collect()
+    let mut bars: Vec<_> = runs.into_iter().map(bar).collect();
+    bars.sort_by_key(|bar| bar.is_beside);
+    bars
+}
+
+/// The place of a bar on top of another one, with the gap that separates them.
+fn lower_half(place: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let from = |top: Pixels| {
+        let origin = place.origin + point(px(0.), top);
+        Bounds::new(origin, size(place.size.width, place.size.height - top))
+    };
+    let middle = place.size.height / 2.;
+    (from(middle - px(1.)), from(middle + px(1.)))
+}
+
+/// The time in which one job or more ran, from `from` on.
+fn busy(runs: &[Run], from: f64) -> f64 {
+    let mut times: Vec<_> = runs.iter().map(|run| (run.start, run.end)).collect();
+    times.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut until = from;
+    let mut busy = 0.0;
+    for (start, end) in times {
+        busy += (end - start.max(until)).max(0.0);
+        until = until.max(end);
+    }
+    busy
 }
 
 struct CpuChart {
@@ -260,7 +307,13 @@ impl CpuChart {
             let start = x(bar.start);
             let length = (x(bar.end) - start - px(2.)).max(px(3.));
             let place = Bounds::new(point(start, bottom + px(7.)), size(length, px(22.)));
-            paint_job(bar, place, theme, window, cx);
+            if bar.is_beside {
+                let (gap, place) = lower_half(place);
+                window.paint_quad(fill(gap, theme.surface));
+                paint_job(bar, place, theme, window, cx);
+            } else {
+                paint_job(bar, place, theme, window, cx);
+            }
         }
 
         let mut text = |text: String, at: Point<Pixels>, align| {
@@ -322,17 +375,18 @@ impl CpuChart {
         window.paint_quad(circle);
     }
 
-    /// The time, the busy cores and the job at a point.
+    /// The time, the busy cores and the jobs at a point.
     fn hover_text(&self, at: &ComputerPoint) -> String {
         let ran = |bar: &&Bar| bar.start <= at.time && (bar.is_active || bar.end >= at.time);
-        let job = self.bars.iter().find(ran);
-        let job = job.map(|bar| format!(", {}", bar.job_type.label()));
+        let jobs = self.bars.iter().filter(ran);
+        let jobs: Vec<_> = jobs.map(|bar| bar.job_type.label()).collect();
+        let jobs = if jobs.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", jobs.join(" + "))
+        };
         let (time, busy) = (time_of_day(at.time), at.used.busy_cores.round());
-        format!(
-            "{time}, {busy} of {} cores busy{}",
-            at.used.cores,
-            job.unwrap_or_default()
-        )
+        format!("{time}, {busy} of {} cores busy{jobs}", at.used.cores)
     }
 }
 
@@ -382,7 +436,7 @@ fn paint_job(bar: &Bar, place: Bounds<Pixels>, theme: Theme, window: &mut Window
         Default::default(),
     );
     window.paint_quad(shape);
-    if place.size.width > px(22.) {
+    if place.size.width > px(22.) && place.size.height > px(16.) {
         let icon_place = Bounds::centered_at(place.center(), size(px(16.), px(16.)));
         // GPUI keeps the picture of an icon under its name.
         let (name, data) = if bar.is_bad {
@@ -476,6 +530,32 @@ mod tests {
         assert_eq!(find(297.).as_deref(), Some("narrow"));
         assert_eq!(find(303.).as_deref(), Some("narrow"));
         assert_eq!(find(250.), None);
+    }
+
+    #[test]
+    fn a_job_beside_another_one_gets_its_own_bar() {
+        let job = super::super::tests::job(1, "a job");
+        let run = |start: f64, end: f64| Run {
+            job: &job,
+            start,
+            end,
+            is_active: false,
+        };
+        // The last main job starts while the second short job still runs.
+        let runs = [
+            run(90.0, 200.0),
+            run(0.0, 80.0),
+            run(70.0, 100.0),
+            run(10.0, 20.0),
+        ];
+        let starts: Vec<_> = bars(&runs)
+            .iter()
+            .map(|bar| (bar.start, bar.is_beside))
+            .collect();
+        let expected = [(0.0, false), (90.0, false), (10.0, true), (70.0, true)];
+        assert_eq!(starts, expected);
+        assert_eq!(busy(&runs, 0.0), 200.0, "no time counts twice");
+        assert_eq!(busy(&runs, 50.0), 150.0);
     }
 
     #[test]

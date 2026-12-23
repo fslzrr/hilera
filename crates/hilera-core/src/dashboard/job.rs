@@ -15,6 +15,8 @@ pub struct JobView {
     pub pid: Option<i32>,
     pub name: String,
     pub low: bool,
+    /// No other job runs beside it.
+    pub exclusive: bool,
     pub job_type: JobType,
     /// The folder of the job. The home folder is "~".
     pub folder: String,
@@ -154,7 +156,7 @@ impl JobView {
         }
     }
 
-    /// The priority, the issue and the thread in one line.
+    /// The priority, "Exclusive", the issue and the thread in one line.
     pub fn subtitle(&self) -> String {
         let ticket = self.ticket();
         let thread = self.thread.as_ref().map(|thread| {
@@ -166,6 +168,7 @@ impl JobView {
         });
         let parts = [
             self.low.then(|| "Low priority".to_string()),
+            self.exclusive.then(|| "Exclusive".to_string()),
             Some(ticket.to_string()),
             thread,
         ];
@@ -285,6 +288,7 @@ pub(crate) mod tests {
             pid: None,
             name: name.into(),
             low: false,
+            exclusive: false,
             job_type: JobType::of(name, ""),
             folder: String::new(),
             command: String::new(),
@@ -394,6 +398,9 @@ pub(crate) mod tests {
             app: "T3 Code",
         });
         assert_eq!(job.subtitle(), "Low priority · FER-1 · Fix the list");
+        job.low = false;
+        job.exclusive = true;
+        assert_eq!(job.subtitle(), "Exclusive · FER-1 · Fix the list");
         assert_eq!(job.thread_text(), "FER-1 Fix the list (T3 Code)");
         assert_eq!(view("tests").subtitle(), "Thread not known");
     }

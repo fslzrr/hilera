@@ -10,21 +10,57 @@ use crate::{Paths, events::now, reason, sys};
 /// A job that waited this long goes to the front, in seconds. Without this limit, a low job can wait
 /// as long as new normal jobs come.
 const MAX_WAIT: f64 = 20.0 * 60.0;
+/// The start of the name of a file that marks the ticket of a short job.
+const MARK: &str = "short-";
 
 /// The folder that all `hilera` processes share.
 ///
 /// - A ticket is a file for a waiting job. Its name is `<class>-<time>-<process>`. The class is 0 for
 ///   a normal job and 1 for a low job. The class and the time give the order.
 ///   Its process holds a file lock on it, and the system releases that lock when the process ends.
-/// - `lock` is held while a job runs.
-/// - `active` describes the job that runs. Its process holds a file lock on it, as on a ticket.
+/// - `short-<ticket>` marks the ticket of a short job, which can run beside the active job. It is not
+///   in the ticket, because older versions read the whole ticket as the name of the job.
+/// - `lock` is held while a job runs in the main place.
+/// - `active` describes the job in the main place. Its process holds a file lock on it, as on a
+///   ticket.
+/// - `beside-lock` and `beside-active` are the same for the place of a short job. Older versions do
+///   not know these files, and use only the main place.
+///
+/// An exclusive job holds both locks, so nothing can run beside it, also no job of an older version.
 pub struct Queue {
     pub paths: Paths,
 }
 
-/// The content of the file `active`.
+/// Where a job runs. Each place has one job at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Main,
+    /// Only for short jobs, and they start here only while a job runs in the main place.
+    Beside,
+}
+
+impl Place {
+    pub const ALL: [Self; 2] = [Self::Main, Self::Beside];
+
+    pub fn active_file(self) -> &'static str {
+        match self {
+            Self::Main => "active",
+            Self::Beside => "beside-active",
+        }
+    }
+
+    pub fn lock_file(self) -> &'static str {
+        match self {
+            Self::Main => "lock",
+            Self::Beside => "beside-lock",
+        }
+    }
+}
+
+/// The content of the file `active` or `beside-active`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActiveJob {
+    pub place: Place,
     /// The number of the `hilera` process.
     pub pid: i32,
     /// False after "kill -9" of that process, while its command still runs. The number can then
@@ -39,12 +75,14 @@ pub(crate) struct ActiveJob {
 pub(crate) struct Ticket {
     pub id: String,
     path: PathBuf,
+    mark: PathBuf,
     _lock: File,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.mark);
     }
 }
 
@@ -61,26 +99,35 @@ impl Queue {
         Ok(tickets.iter().map(|id| self.read(id)).collect())
     }
 
-    /// The active job with its time, for example "FER-1 check (3 min)".
-    pub fn active(&self) -> Option<String> {
-        let ActiveJob { name, since, .. } = self.active_job()?;
-        Some(format!("{name} ({} min)", ((now() - since) / 60.0) as i64))
+    /// The active jobs with their times, for example "FER-1 check (3 min)". The job in the main
+    /// place comes first.
+    pub fn active(&self) -> Vec<String> {
+        let text = |ActiveJob { name, since, .. }| {
+            format!("{name} ({} min)", ((now() - since) / 60.0) as i64)
+        };
+        self.active_jobs().into_iter().map(text).collect()
     }
 
-    pub(crate) fn active_job(&self) -> Option<ActiveJob> {
-        let mut file = File::open(self.paths.dir.join("active")).ok()?;
+    pub(crate) fn active_jobs(&self) -> Vec<ActiveJob> {
+        let jobs = Place::ALL.map(|place| self.active_job(place));
+        jobs.into_iter().flatten().collect()
+    }
+
+    pub(crate) fn active_job(&self, place: Place) -> Option<ActiveJob> {
+        let mut file = File::open(self.paths.dir.join(place.active_file())).ok()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         let mut parts = text.trim_end_matches('\n').splitn(3, '\t');
         let active = ActiveJob {
+            place,
             pid: parts.next()?.parse().ok()?,
             is_alive: is_locked(&file),
             since: parts.next()?.parse().ok()?,
             name: parts.next()?.to_string(),
         };
         // After "kill -9" of the queue, the file stays. Its command then still holds the lock.
-        let lock = File::open(self.paths.dir.join("lock")).ok()?;
+        let lock = File::open(self.paths.dir.join(place.lock_file())).ok()?;
         is_locked(&lock).then_some(active)
     }
 
@@ -95,8 +142,17 @@ impl Queue {
             let Ok(id) = entry?.file_name().into_string() else {
                 continue;
             };
-            let Some(pid) = ticket_pid(&id) else { continue };
             let path = self.paths.dir.join(&id);
+            if let Some(ticket) = id.strip_prefix(MARK) {
+                // A killed job can leave its mark. A new job writes the mark before its ticket, so a
+                // missing ticket is not enough.
+                let is_old = ticket_pid(ticket).is_some_and(|pid| !sys::process_exists(pid));
+                if is_old {
+                    let _ = fs::remove_file(path);
+                }
+                continue;
+            }
+            let Some(pid) = ticket_pid(&id) else { continue };
             let Ok(file) = File::open(&path) else {
                 continue;
             };
@@ -112,7 +168,14 @@ impl Queue {
         Ok(tickets)
     }
 
-    pub(crate) fn add_ticket(&self, name: &str, low: bool) -> io::Result<Ticket> {
+    /// The first of these tickets that can run beside the active job.
+    pub(crate) fn first_short<'a>(&self, tickets: &'a [String]) -> Option<&'a String> {
+        let is_short = |id: &&String| self.paths.dir.join(format!("{MARK}{id}")).exists();
+        tickets.iter().find(is_short)
+    }
+
+    /// `is_short` tells if the job can run beside the active job.
+    pub(crate) fn add_ticket(&self, name: &str, low: bool, is_short: bool) -> io::Result<Ticket> {
         let pid = process::id();
         let id = format!("{}-{:017.6}-{pid}", u8::from(low), now());
         let path = self.paths.dir.join(&id);
@@ -125,34 +188,41 @@ impl Queue {
         })?;
         file.lock()?;
         writeln!(file, "{name}")?;
-        fs::rename(draft, &path)?;
-        Ok(Ticket {
+        let ticket = Ticket {
+            mark: self.paths.dir.join(format!("{MARK}{id}")),
             id,
             path,
             _lock: file,
-        })
+        };
+        if is_short {
+            File::create(&ticket.mark)?;
+        }
+        fs::rename(draft, &ticket.path)?;
+        Ok(ticket)
     }
 
-    pub(crate) fn open_lock(&self) -> io::Result<File> {
+    pub(crate) fn open_lock(&self, place: Place) -> io::Result<File> {
         OpenOptions::new()
             .append(true)
             .create(true)
-            .open(self.paths.dir.join("lock"))
+            .open(self.paths.dir.join(place.lock_file()))
     }
 
-    /// Describes the active job. The result holds the lock on the file.
-    pub(crate) fn set_active(&self, name: &str) -> io::Result<File> {
+    /// Describes the active job in this place. The result holds the lock on the file.
+    pub(crate) fn set_active(&self, place: Place, name: &str) -> io::Result<File> {
         let pid = process::id();
-        let draft = self.paths.dir.join(format!("active-{pid}"));
+        let file = place.active_file();
+        let draft = self.paths.dir.join(format!("{file}-{pid}"));
+        let path = self.paths.dir.join(file);
         let mut file = File::create(&draft)?;
         file.lock()?;
         write!(file, "{pid}\t{:.6}\t{name}", now())?;
-        fs::rename(draft, self.paths.dir.join("active"))?;
+        fs::rename(draft, path)?;
         Ok(file)
     }
 
-    pub(crate) fn clear_active(&self) {
-        let _ = fs::remove_file(self.paths.dir.join("active"));
+    pub(crate) fn clear_active(&self, place: Place) {
+        let _ = fs::remove_file(self.paths.dir.join(place.active_file()));
     }
 
     /// The text of a file in the folder, without the line end. For a ticket, this is the job name.
@@ -249,6 +319,10 @@ mod tests {
             "lock",
             "active",
             "active-7",
+            "beside-lock",
+            "beside-active",
+            "beside-active-7",
+            "short-0-1797733603.952373-92960",
             "new-7",
             "events.jsonl",
             "2-1-7",

@@ -48,6 +48,8 @@ pub struct LoggedJob {
     pub pid: Option<i32>,
     pub name: String,
     pub low: bool,
+    /// No other job runs beside it.
+    pub exclusive: bool,
     pub folder: String,
     pub command: Vec<String>,
     /// The T3 Code thread, or an empty text.
@@ -199,6 +201,7 @@ impl LoggedJob {
             pid: events::pid(fields),
             name: text(&fields["name"]),
             low: flag(&fields["low"]),
+            exclusive: flag(&fields["exclusive"]),
             folder: text(&fields["cwd"]),
             command: command.into_iter().flatten().map(text).collect(),
             thread: text(&fields["thread"]),
@@ -213,6 +216,10 @@ impl LoggedJob {
     /// The time from the start to the end. A change of the clock can make it impossible to know.
     pub fn run_time(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.ended?.time - self.started?).ok()
+    }
+
+    pub(crate) fn kind(&self) -> Option<&str> {
+        kind(&self.command)
     }
 }
 
@@ -230,7 +237,7 @@ fn flag(value: &Value) -> bool {
 }
 
 /// The script or tool that does the work, to compare a job with earlier jobs.
-fn kind(command: &[String]) -> Option<&str> {
+pub(crate) fn kind(command: &[String]) -> Option<&str> {
     let base = |word: &'_ str| word.rfind('/').map_or(0, |slash| slash + 1);
     let mut words = command
         .iter()
@@ -312,6 +319,7 @@ mod tests {
             pid: Some(7),
             name: "a job".into(),
             low: true,
+            exclusive: false,
             folder: "/a".into(),
             command: words("make all"),
             thread: "t1".into(),

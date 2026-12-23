@@ -476,12 +476,17 @@ fn groups_below(table: &str, known: &[i32]) -> BTreeSet<i32> {
     groups
 }
 
+/// From this call on, each new command keeps this lock open, as `start` does with its own lock.
+pub fn keep_open(lock: &File) -> io::Result<()> {
+    Ok(fcntl_setfd(lock, FdFlags::empty())?)
+}
+
 /// Starts a command in its own group. The command and its child processes keep `lock` open, so the
 /// lock stays until they all end or until this process unlocks it.
 ///
 /// The group exists when this function returns. A stop after that reaches the whole job.
 pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
-    fcntl_setfd(lock, FdFlags::empty())?;
+    keep_open(lock)?;
     // If the caller ignores CHLD, Linux throws the exit code of the command away. A handler
     // prevents that. The command itself gets the default again.
     flag::register(SIGCHLD, Arc::default())?;

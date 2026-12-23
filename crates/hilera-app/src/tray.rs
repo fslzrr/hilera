@@ -126,16 +126,14 @@ fn lines(snapshot: Option<&Snapshot>, error: Option<&str>, now: f64) -> Vec<Stri
     let Some(snapshot) = snapshot else {
         return vec!["Loading…".into()];
     };
-    let mut lines = match &snapshot.active {
-        Some(active) => {
-            let left = active.job.time_left(now);
-            vec![
-                format!("Active: {}", short(&active.job.name)),
-                format!("Time: {left}"),
-            ]
-        }
-        None => vec!["No active job".into()],
-    };
+    let mut lines = Vec::new();
+    for active in &snapshot.active {
+        lines.push(format!("Active: {}", short(&active.job.name)));
+        lines.push(format!("Time: {}", active.job.time_left(now)));
+    }
+    if lines.is_empty() {
+        lines.push("No active job".into());
+    }
     lines.push(match snapshot.waiting.len() {
         0 => "No waiting jobs".into(),
         1 => "1 waiting job".into(),
@@ -182,6 +180,7 @@ mod tests {
             pid: None,
             name: name.into(),
             low: false,
+            exclusive: false,
             job_type: JobType::Other,
             folder: String::new(),
             command: String::new(),
@@ -196,14 +195,16 @@ mod tests {
         }
     }
 
-    fn snapshot(active: Option<JobView>, waiting: usize) -> Snapshot {
+    fn snapshot(active: impl IntoIterator<Item = JobView>, waiting: usize) -> Snapshot {
+        let active = active.into_iter().enumerate().map(|(n, job)| Active {
+            job,
+            is_beside: n > 0,
+            has_queue: true,
+            usage: None,
+            steps: Vec::new(),
+        });
         Snapshot {
-            active: active.map(|job| Active {
-                job,
-                has_queue: true,
-                usage: None,
-                steps: Vec::new(),
-            }),
+            active: active.collect(),
             waiting: vec![job("b"); waiting],
             ..Snapshot::default()
         }
@@ -231,6 +232,18 @@ mod tests {
         new.expected = None;
         assert_eq!(show(Some(new), 0)[1], "Time: usual time not known");
         assert_eq!(show(None, 0), ["No active job", "No waiting jobs"]);
+        let mut short = job("lint");
+        short.expected = Some(270.0);
+        assert_eq!(
+            lines(Some(&snapshot([job("build"), short], 0)), None, now),
+            [
+                "Active: build",
+                "Time: about 6 min left",
+                "Active: lint",
+                "Time: about 30 s left",
+                "No waiting jobs"
+            ]
+        );
     }
 
     #[test]
