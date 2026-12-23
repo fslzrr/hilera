@@ -23,13 +23,17 @@ const REMIND: Duration = Duration::from_secs(60);
 /// After a stop, the time that a command has to end. After that, its child processes get the same
 /// time.
 const GRACE: Duration = Duration::from_secs(60);
-/// After a stop, how often the queue looks for new processes of the job.
+/// After a stop, how often the queue looks for new processes of the job. After the end by force, it
+/// only looks this often if signals can reach the command.
 const WATCH: Duration = Duration::from_millis(200);
 /// How long a command can run after this process can no longer signal it, before the user gets a
 /// message. The system refuses the signals for the group of the command, for example because the
-/// group belongs to another user. Or all groups are gone. In the normal case, the end of the
+/// group belongs to another user. Or all groups are gone. After the end by force, it is enough that
+/// the system refuses the signals for the process of the command. In the normal case, the end of the
 /// command arrives almost at once.
 const LOST: Duration = Duration::from_secs(5);
+/// The shortest time between two attempts to end a command by force. Each new attempt runs "ps".
+const RETRY: Duration = Duration::from_secs(2);
 /// The exit code of a command that TERM stopped.
 const STOPPED: u8 = 128 + 15;
 
@@ -89,7 +93,12 @@ impl Job {
             Ok((mut child, mut group)) => {
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
                 let status;
-                (status, stopped) = until_ended(&mut group, GRACE, &signals)?;
+                (status, stopped) = until_ended(&mut group, GRACE, &signals, |error| {
+                    say!(
+                        "cannot stop the command: {}. It can continue to run",
+                        reason(error)
+                    );
+                })?;
                 if stopped {
                     // The next job must have a free computer.
                     finish(&mut group, GRACE, &signals);
@@ -156,43 +165,56 @@ impl Job {
 }
 
 /// Waits until the command ends. It passes each stop on to the group. If the command still runs
-/// `grace` after the first stop, it ends the group by force. The result tells if a stop came.
+/// `grace` after the first stop, it ends the group by force. If the system refuses that, it tries
+/// again when the system accepts signals. It calls `tell` once at most, if no stop can reach the
+/// command for the time `LOST`. The result tells if a stop came.
 fn until_ended(
     group: &mut Group,
     grace: Duration,
     signals: &Receiver<Signal>,
+    mut tell: impl FnMut(&io::Error),
 ) -> io::Result<(ExitStatus, bool)> {
     let mut stopped: Option<Instant> = None;
-    let mut killed = false;
+    // The last attempt to end the command by force, and if it reached the command.
+    let mut killed: Option<Instant> = None;
+    let mut reached = false;
     let mut lost: Option<Instant> = None;
     let mut told = false;
     loop {
-        let signal = match stopped {
-            Some(since) if !killed => {
-                // A command that handles the stop can still start processes.
+        let signal = if let Some(since) = stopped {
+            // A command that handles the stop can still start processes. After the end by force,
+            // the command can run for a long time, so "ps" then runs only before a new attempt.
+            if killed.is_none() {
                 group.find_children();
-                if !told {
-                    match group.cannot_stop() {
-                        Some(error) if lost.get_or_insert_with(Instant::now).elapsed() >= LOST => {
-                            say!(
-                                "cannot stop the command: {}. It can continue to run",
-                                reason(&error)
-                            );
-                            told = true;
-                        }
-                        Some(_) => {}
-                        // The system can accept the signals again.
-                        None => lost = None,
-                    }
-                }
-                if since.elapsed() >= grace {
-                    killed = true;
-                    group.kill();
-                    continue;
-                }
-                signals.recv_timeout(WATCH)
             }
-            _ => signals.recv().map_err(RecvTimeoutError::from),
+            let error = group.cannot_stop();
+            if let Some(error) = &error {
+                // This can also occur after the system accepted the end by force, because the
+                // signal can reach only a part of the group.
+                reached = false;
+                if lost.get_or_insert_with(Instant::now).elapsed() >= LOST && !told {
+                    tell(error);
+                    told = true;
+                }
+            } else {
+                // The system can accept the signals again.
+                lost = None;
+            }
+            match killed {
+                None if since.elapsed() >= grace => {
+                    reached = group.kill();
+                    killed = Some(Instant::now());
+                }
+                Some(last) if !reached && error.is_none() && last.elapsed() >= RETRY => {
+                    group.find_children();
+                    reached = group.kill();
+                    killed = Some(Instant::now());
+                }
+                _ => {}
+            }
+            signals.recv_timeout(WATCH)
+        } else {
+            signals.recv().map_err(RecvTimeoutError::from)
         };
         match signal {
             Ok(Signal::Stop) => {
@@ -223,7 +245,8 @@ fn finish(group: &mut Group, grace: Duration, signals: &Receiver<Signal>) {
             return;
         }
         if began.elapsed() >= grace {
-            return group.kill();
+            group.kill();
+            return;
         }
         if let Ok(Signal::Stop) = signals.recv_timeout(WATCH) {
             group.stop();
@@ -291,7 +314,10 @@ impl Drop for Record<'_> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::sys::System;
+    use rustix::{io::Errno, process::Pid};
     use std::{
+        cell::Cell,
         io::{BufRead, BufReader, Read},
         process::Stdio,
     };
@@ -325,7 +351,7 @@ mod tests {
         sender.send(Signal::Stop).unwrap();
         thread::spawn(move || sender.send(Signal::Ended(child.wait())));
         let (status, stopped) =
-            until_ended(&mut group, Duration::from_millis(300), &signals).unwrap();
+            until_ended(&mut group, Duration::from_millis(300), &signals, |_| {}).unwrap();
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
     }
 
@@ -351,7 +377,7 @@ mod tests {
             sender.send(Signal::Stop).unwrap();
             thread::spawn(move || sender.send(Signal::Ended(child.wait())));
             let grace = Duration::from_secs(2);
-            until_ended(&mut group, grace, &signals).unwrap();
+            until_ended(&mut group, grace, &signals, |_| {}).unwrap();
             finish(&mut group, grace, &signals);
 
             let pid = lines.next().unwrap().unwrap().parse().unwrap();
@@ -365,8 +391,6 @@ mod tests {
 
     #[test]
     fn a_stop_reaches_a_command_that_was_of_another_user_for_a_moment() {
-        use rustix::{io::Errno, process::Pid};
-        use std::cell::Cell;
         thread_local! {
             static MISSED: Cell<bool> = const { Cell::new(false) };
         }
@@ -385,14 +409,194 @@ mod tests {
         // Under load, "ps" can use its full limit of 5 seconds more than once before the end by
         // force. The command must run much longer than that.
         let (mut child, mut group) = sys::start(Command::new("sleep").arg("60"), &lock).unwrap();
-        group.with_system(root_for_a_moment);
+        group.with_system(System {
+            signal_group: root_for_a_moment,
+            ..System::REAL
+        });
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Stop).unwrap();
         thread::spawn(move || sender.send(Signal::Ended(child.wait())));
-        let (status, stopped) = until_ended(&mut group, Duration::from_secs(2), &signals).unwrap();
+        let (status, stopped) =
+            until_ended(&mut group, Duration::from_secs(2), &signals, |_| {}).unwrap();
         // Without the fix, the end by force goes to no process, and "sleep" ends with 0.
         assert_eq!((sys::exit_code(status), stopped), (128 + 9, true));
         assert!(MISSED.get(), "the system refused the TERM");
+    }
+
+    thread_local! {
+        /// The state of the fake systems below. `until_ended` calls them on the thread of the test.
+        static SEEN: Cell<Seen> = const { Cell::new(Seen::NOTHING) };
+    }
+
+    #[derive(Clone, Copy)]
+    struct Seen {
+        terms: u32,
+        kills: u32,
+        messages: u32,
+        /// The tests of the group after a certain moment.
+        tests: u32,
+        /// The searches for child processes after the first end by force. Each one runs "ps".
+        searches: u32,
+    }
+
+    impl Seen {
+        const NOTHING: Self = Self {
+            terms: 0,
+            kills: 0,
+            messages: 0,
+            tests: 0,
+            searches: 0,
+        };
+
+        fn change(change: impl FnOnce(&mut Self)) -> Self {
+            let mut seen = SEEN.get();
+            change(&mut seen);
+            SEEN.set(seen);
+            seen
+        }
+    }
+
+    /// Counts the searches for child processes and finds none.
+    fn count_searches() -> io::Result<String> {
+        Seen::change(|seen| seen.searches += u32::from(seen.kills > 0));
+        Ok(String::new())
+    }
+
+    type SignalGroup = fn(Pid, Option<rustix::process::Signal>) -> sys::Answer;
+
+    /// Stops a command of 60 seconds with this fake system. Returns its exit code and what the
+    /// system and the user saw.
+    fn stop_with(
+        signal_group: SignalGroup,
+        test_process: fn(Pid) -> sys::Answer,
+        grace: Duration,
+    ) -> (u8, Seen) {
+        SEEN.set(Seen::NOTHING);
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = sys::start(Command::new("sleep").arg("60"), &lock).unwrap();
+        group.with_system(System {
+            signal_group,
+            test_process,
+            process_table: count_searches,
+        });
+        let (sender, signals) = mpsc::channel();
+        sender.send(Signal::Stop).unwrap();
+        thread::spawn(move || sender.send(Signal::Ended(child.wait())));
+        let tell = |error: &io::Error| {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            Seen::change(|seen| seen.messages += 1);
+        };
+        let (status, stopped) = until_ended(&mut group, grace, &signals, tell).unwrap();
+        assert!(stopped);
+        (sys::exit_code(status), SEEN.get())
+    }
+
+    #[test]
+    fn a_refused_end_by_force_shows_one_message() {
+        /// Refuses all signals. The command ends some tests after the end by force and the message,
+        /// so that a second message has the time to show.
+        fn refuse(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            let seen = Seen::change(|seen| match signal {
+                Some(rustix::process::Signal::KILL) => seen.kills += 1,
+                None if seen.kills > 0 && seen.messages > 0 => seen.tests += 1,
+                _ => {}
+            });
+            if seen.tests == 5 {
+                let _ = sys::signal_group(group, Some(rustix::process::Signal::KILL));
+            }
+            Err(Errno::PERM)
+        }
+        /// The same, but it refuses nothing before the end by force. The command ignores the stop.
+        fn refuse_late(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            if SEEN.get().kills == 0 && signal != Some(rustix::process::Signal::KILL) {
+                return Ok(());
+            }
+            refuse(group, signal)
+        }
+        let _guard = crate::test_guard::starts_processes();
+        // Without the fix, there is no message, and "sleep" ends with 0.
+        let (code, seen) = stop_with(refuse_late, |_| Ok(()), Duration::ZERO);
+        assert_eq!((code, seen.messages), (128 + 9, 1));
+        assert_eq!(
+            seen.searches, 0,
+            "\"ps\" must not run while the command runs"
+        );
+        // Here the message usually shows before the end by force.
+        let (code, seen) = stop_with(refuse, |_| Ok(()), LOST + Duration::from_secs(2));
+        assert_eq!((code, seen.messages), (128 + 9, 1));
+    }
+
+    #[test]
+    fn a_refused_end_by_force_repeats_until_it_reaches_the_command() {
+        /// Refuses only the first end by force. The command ignores the stop.
+        fn refuse_once(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            match signal {
+                Some(rustix::process::Signal::TERM) => {
+                    Seen::change(|seen| seen.terms += 1);
+                    Ok(())
+                }
+                Some(rustix::process::Signal::KILL)
+                    if Seen::change(|seen| seen.kills += 1).kills == 1 =>
+                {
+                    Err(Errno::PERM)
+                }
+                _ => sys::signal_group(group, signal),
+            }
+        }
+        /// The first end by force reaches only other processes in the group of the command. After
+        /// that, the system refuses the signals for some tests.
+        fn reach_a_part(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            if signal.is_none() && SEEN.get().kills == 1 {
+                let seen = Seen::change(|seen| seen.tests += 1);
+                return if seen.tests <= 3 {
+                    Err(Errno::PERM)
+                } else {
+                    Ok(())
+                };
+            }
+            let answer = refuse_once(group, signal);
+            if SEEN.get().kills == 1 {
+                return Ok(());
+            }
+            answer
+        }
+        let _guard = crate::test_guard::starts_processes();
+        for system in [refuse_once, reach_a_part] {
+            // Without the fix, "sleep" ends with 0.
+            let began = Instant::now();
+            let (code, seen) = stop_with(system, |_| Ok(()), Duration::ZERO);
+            assert!(began.elapsed() >= RETRY, "there is a pause before it");
+            assert_eq!((code, seen.kills), (128 + 9, 2));
+            assert_eq!(seen.searches, 1, "one for the new attempt");
+            assert_eq!(seen.terms, 1, "a second TERM can cut off the clean-up");
+        }
+    }
+
+    #[test]
+    fn an_accepted_signal_for_the_group_does_not_hide_a_refused_command() {
+        /// As on Linux for a group with a command of root and a process that ended: the system
+        /// accepts each signal, but the first end by force does not reach the command.
+        fn accept(group: Pid, signal: Option<rustix::process::Signal>) -> sys::Answer {
+            if signal == Some(rustix::process::Signal::KILL)
+                && Seen::change(|seen| seen.kills += 1).kills > 1
+            {
+                return sys::signal_group(group, signal);
+            }
+            Ok(())
+        }
+        fn refuse_if(refused: bool) -> sys::Answer {
+            if refused { Err(Errno::PERM) } else { Ok(()) }
+        }
+        let _guard = crate::test_guard::starts_processes();
+        // The command belongs to root until the message shows. Without the test of its process,
+        // there is no message, and "sleep" ends with 0.
+        let until_message = |_| refuse_if(SEEN.get().messages == 0);
+        let (code, seen) = stop_with(accept, until_message, Duration::ZERO);
+        assert_eq!((code, seen.kills, seen.messages), (128 + 9, 2, 1));
+        // The command belongs to root only until the first end by force, so no later test fails.
+        let until_kill = |_| refuse_if(SEEN.get().kills == 0);
+        let (code, seen) = stop_with(accept, until_kill, Duration::ZERO);
+        assert_eq!((code, seen.kills, seen.messages), (128 + 9, 2, 0));
     }
 
     #[test]
@@ -401,10 +605,13 @@ mod tests {
         let lock = File::open("/dev/null").unwrap();
         let (mut child, mut group) = sys::start(&mut Command::new("true"), &lock).unwrap();
         // As if the command left a process of root in its group.
-        group.with_system(|_, _| Err(rustix::io::Errno::PERM));
+        group.with_system(System {
+            signal_group: |_, _| Err(Errno::PERM),
+            ..System::REAL
+        });
         let (sender, signals) = mpsc::channel();
         sender.send(Signal::Ended(child.wait())).unwrap();
-        until_ended(&mut group, GRACE, &signals).unwrap();
+        until_ended(&mut group, GRACE, &signals, |_| {}).unwrap();
         let grace = Duration::from_secs(5);
         let began = Instant::now();
         finish(&mut group, grace, &signals);

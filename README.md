@@ -77,7 +77,7 @@ To try a change, set `HILERA_DIR` to an empty folder and start `cargo run -- "<j
 
 To cancel a waiting or active job, give its name or the process number of its queue process to `cancel`.
 
-The command returns when the job and its child processes ended. A process that fully detaches from the job, as a daemon does, continues to run. The same is true for a process of another user, for example a command that the job starts with `sudo`. If `sudo` is the command of the job itself, `cancel` waits until it ends. To find child processes in other process groups, the queue uses `ps`. If `ps` cannot run or gives no answer for 5 seconds, the job shows a message and these processes can continue to run. If the stop cannot reach the command itself for 5 seconds, the job shows the message "cannot stop the command" and the reason. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find a command that still runs after `kill -9` of its queue process.
+The command returns when the job and its child processes ended. A process that fully detaches from the job, as a daemon does, continues to run. The same is true for a process of another user, for example a command that the job starts with `sudo`. If `sudo` is the command of the job itself, `cancel` waits until it ends. To find child processes in other process groups, the queue uses `ps`. If `ps` cannot run or gives no answer for 5 seconds, the job shows a message and these processes can continue to run. If the stop cannot reach the command itself for 5 seconds, the job shows the message "cannot stop the command" and the reason. It shows this message only once. The exit code of the canceled job is usually 143, or 137 if the queue ended it by force. A command that handles the stop signal can give another exit code. If two jobs have the same name, `cancel` stops none of them and shows their process numbers. The exit code of `cancel` is 1 if it finds no job or more than one job. It does not find a command that still runs after `kill -9` of its queue process.
 
 The queue runs the waiting jobs in this order:
 
@@ -103,7 +103,7 @@ The result for the total wait depends on the exact arrival times. The replay als
 More details of the queue:
 
 - Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job. The queue does not read scripts: if the interpreter in the `#!` line is missing, the job fails only after the wait.
-- If a command still runs 60 seconds after a stop signal, the queue ends it by force. Child processes that still run after the command ends get 60 more seconds.
+- If a command still runs 60 seconds after a stop signal, the queue ends it by force. If the system refuses this, for example because the command became root, the queue tries again when the system accepts signals for the command. Child processes that still run after the command ends get 60 more seconds.
 - `cancel` cannot be the name of a job, unless `--low` comes before it.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
