@@ -1,15 +1,28 @@
 //! The counters of the whole computer, read from the system without a command.
 
-use crate::computer::{Memory, Reading};
+use crate::computer::{Pressure, Reading};
+use std::time::{Duration, Instant};
+
+/// What the system tells about the memory. `Reading` describes the fields.
+#[derive(Debug, PartialEq)]
+struct Memory {
+    available: u64,
+    pressure: Pressure,
+    waited: Option<(Duration, Duration)>,
+}
 
 /// Reads the counters now. The result is `None` if the system does not give one of them.
 pub fn computer() -> Option<Reading> {
     let (busy, idle) = system::ticks()?;
+    let memory = system::memory()?;
     Some(Reading {
+        time: Instant::now(),
         busy,
         idle,
         cores: usize::try_from(system_value(libc::_SC_NPROCESSORS_ONLN)?).ok()?,
-        memory: system::memory()?,
+        available: memory.available,
+        pressure: memory.pressure,
+        waited: memory.waited,
     })
 }
 
@@ -21,8 +34,7 @@ fn system_value(name: i32) -> Option<u64> {
 
 #[cfg(not(target_os = "linux"))]
 mod system {
-    use super::{Memory, system_value};
-    use crate::computer::Pressure;
+    use super::{Memory, Pressure, system_value};
     use std::{ffi::CStr, mem, ptr, sync::LazyLock};
 
     /// The right to ask the system about this computer. Each call of `mach_host_self` counts, so
@@ -68,9 +80,13 @@ mod system {
             + u64::from(info.wire_count)
             + u64::from(info.compressor_page_count);
         let used = used * system_value(libc::_SC_PAGESIZE)?;
+        // The system keeps a part of the memory for itself from its start. Older versions of macOS
+        // do not tell the size without this part.
+        let all = number::<u64>(c"hw.memsize_usable").or_else(|| number(c"hw.memsize"))?;
         Some(Memory {
+            available: all.saturating_sub(used),
             pressure,
-            available: number::<u64>(c"hw.memsize")?.saturating_sub(used),
+            waited: None,
         })
     }
 
@@ -108,8 +124,7 @@ mod system {
 /// The files of Linux.
 #[cfg(any(test, target_os = "linux"))]
 mod parse {
-    use super::Memory;
-    use crate::computer::Pressure;
+    use super::{Duration, Memory, Pressure};
 
     /// The first line has the ticks of all cores: user, nice, system, idle, iowait, irq, softirq
     /// and steal. The two numbers after them are already a part of "user" and "nice".
@@ -134,46 +149,33 @@ mod parse {
             Some(kilobytes * 1024)
         };
         let available = bytes("MemAvailable:")?;
-        let pressure = match (share(waits, "some "), share(waits, "full ")) {
-            (Some(some), Some(full)) => level(some, full, 10.0),
-            // Without the times, only the size is known.
-            _ => {
-                let used = 100.0 - 100.0 * available as f64 / bytes("MemTotal:")? as f64;
-                level(used, used - 5.0, 90.0)
-            }
-        };
+        let share = available as f64 / bytes("MemTotal:")? as f64;
         Some(Memory {
-            pressure,
             available,
+            pressure: if share < 0.05 {
+                Pressure::Critical
+            } else if share < 0.1 {
+                Pressure::High
+            } else {
+                Pressure::Normal
+            },
+            waited: total(waits, "some ").zip(total(waits, "full ")),
         })
     }
 
-    fn level(high: f64, critical: f64, limit: f64) -> Pressure {
-        if critical >= limit {
-            Pressure::Critical
-        } else if high >= limit {
-            Pressure::High
-        } else {
-            Pressure::Normal
-        }
-    }
-
-    /// The share of the last 10 seconds in which some tasks or all tasks waited for memory, in
-    /// percent. The system has no shorter mean value.
-    fn share(waits: &str, line: &str) -> Option<f64> {
+    /// How long some tasks or all tasks waited for memory since the start of the computer. The
+    /// system also has mean values, but the shortest one is over 10 seconds and reacts late.
+    fn total(waits: &str, line: &str) -> Option<Duration> {
         let line = waits.lines().find_map(|text| text.strip_prefix(line))?;
         let mut parts = line.split_whitespace();
-        parts
-            .find_map(|part| part.strip_prefix("avg10="))?
-            .parse()
-            .ok()
+        let total = parts.find_map(|part| part.strip_prefix("total="))?;
+        Some(Duration::from_micros(total.parse().ok()?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::Pressure;
 
     #[test]
     fn the_ticks_of_linux() {
@@ -191,30 +193,23 @@ mod tests {
         let sizes = |available: u64| {
             format!("MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: {available} kB\n")
         };
-        let waits = |some: &str, full: &str| {
-            format!(
-                "some avg10={some} avg60=99.00 avg300=99.00 total=9\nfull avg10={full} avg60=99.00 avg300=99.00 total=9\n"
-            )
-        };
-        let pressure = |available, waits: &str| {
-            let memory = parse::memory(&sizes(available), waits).unwrap();
-            assert_eq!(memory.available, available * 1024);
-            memory.pressure
-        };
-        // The size does not count if the times are known.
-        assert_eq!(pressure(10, &waits("9.99", "0.00")), Pressure::Normal);
-        assert_eq!(pressure(900, &waits("10.00", "9.99")), Pressure::High);
-        assert_eq!(pressure(900, &waits("60.00", "10.00")), Pressure::Critical);
-        assert_eq!(pressure(101, ""), Pressure::Normal);
-        assert_eq!(pressure(99, ""), Pressure::High);
-        assert_eq!(pressure(49, ""), Pressure::Critical);
-        assert_eq!(parse::memory("", &waits("0.00", "0.00")), None);
+        let memory = |available| parse::memory(&sizes(available), "").unwrap();
+        assert_eq!(memory(100).available, 102_400);
+        assert_eq!(memory(100).pressure, Pressure::Normal);
+        assert_eq!(memory(99).pressure, Pressure::High);
+        assert_eq!(memory(49).pressure, Pressure::Critical);
+        assert_eq!(memory(49).waited, None);
+        let waits = "some avg10=9.00 avg60=9.00 avg300=9.00 total=2000000\nfull avg10=9.00 avg60=9.00 avg300=9.00 total=7\n";
+        let waited = parse::memory(&sizes(100), waits).unwrap().waited;
+        let expected = (Duration::from_secs(2), Duration::from_micros(7));
+        assert_eq!(waited, Some(expected));
+        assert_eq!(parse::memory("", waits), None);
     }
 
     #[test]
     fn the_counters_of_this_computer_are_known() {
         let reading = computer().unwrap();
         assert!(reading.cores >= 1);
-        assert!(reading.memory.available > 1_000_000, "{reading:?}");
+        assert!(reading.available > 1_000_000, "{reading:?}");
     }
 }

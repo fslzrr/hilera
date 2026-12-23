@@ -39,7 +39,10 @@ pub fn describe(points: &[ComputerPoint]) -> Option<(String, String)> {
         Pressure::High => ", memory is low",
         Pressure::Critical => ", memory is very low",
     };
-    let numbers = format!("{} of {cores} cores busy{memory}", used.busy_cores.round());
+    // With few cores, the rounded number can be all cores although there is still room.
+    let most = if is_full { cores } else { cores - 1.0 };
+    let busy = used.busy_cores.round().min(most);
+    let numbers = format!("{busy} of {cores} cores busy{memory}");
     Some((format!("{state}{trend}"), numbers))
 }
 
@@ -88,6 +91,31 @@ mod tests {
             assert_eq!(texts(&[(0.0, busy)], pressure), expected);
         }
         assert_eq!(describe(&[]), None);
+    }
+
+    #[test]
+    fn the_numbers_fit_the_state_with_few_cores() {
+        let numbers = |busy_cores| {
+            let memory = Memory {
+                pressure: Pressure::Normal,
+                available: 0,
+            };
+            let used = ComputerUse {
+                cores: 4,
+                busy_cores,
+                memory,
+            };
+            describe(&[ComputerPoint { time: 0.0, used }]).unwrap()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            numbers(3.55),
+            pair("The computer has room", "3 of 4 cores busy")
+        );
+        assert_eq!(
+            numbers(3.7),
+            pair("The computer is busy", "4 of 4 cores busy")
+        );
     }
 
     #[test]

@@ -8,12 +8,16 @@ use std::{
 
 use crate::sys;
 
-/// The shortest time between two readings, in ticks of each core. This is 0.2 seconds. A shorter
-/// time has too few ticks for a good value.
-const MIN_TICKS: u64 = 20;
-/// How long `measure` waits for new ticks at most. If many programs ask, macOS repeats an old answer
-/// for up to a second.
+/// The shortest time between two readings. A shorter time has too few ticks for a good value.
+const MIN_TIME: Duration = Duration::from_millis(220);
+/// A shorter difference, in ticks of each core, is an old answer of the system. macOS answers only a
+/// few requests per second and then repeats the last answer until the second is over.
+const MIN_TICKS: u64 = 10;
+/// How long `measure` waits for new ticks at most.
 const LIMIT: Duration = Duration::from_secs(2);
+/// The memory pressure is high if some tasks waited for memory in this share of the time. It is
+/// critical if all tasks waited at the same time for this share.
+const MAX_WAIT: f64 = 0.1;
 
 /// What the computer uses. A process of any user counts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,15 +58,23 @@ pub enum Pressure {
 /// The counters of the system at one moment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
+    pub time: Instant,
     /// The CPU time of all cores together, in ticks of 0.01 seconds. macOS has only 32 bits for
     /// it, so the values start again at 0 after some weeks.
     pub busy: u32,
     pub idle: u32,
     pub cores: usize,
-    pub memory: Memory,
+    pub available: u64,
+    /// The memory pressure at this moment.
+    pub pressure: Pressure,
+    /// How long some tasks and all tasks waited for memory until now. If the system knows this, it
+    /// replaces `pressure`.
+    pub waited: Option<(Duration, Duration)>,
 }
 
-/// Measures the computer. Keep this value, because the CPU use is a difference between two readings.
+/// Measures the computer. The CPU use is a difference between two readings, so keep this value only
+/// if you call `measure` every few seconds. For one value, make a new meter: an old one gives the
+/// mean value since its last call.
 pub struct ComputerMeter {
     last: Option<Reading>,
 }
@@ -76,10 +88,14 @@ impl ComputerMeter {
         }
     }
 
-    /// The use since the last call. If that was less than 0.2 seconds ago, this waits first. The
-    /// result is `None` if the system gives no values.
+    /// The use since the last call. If that was less than 0.2 seconds ago, this waits first,
+    /// usually for 0.2 seconds and never for much more than 2 seconds. The result is `None` if the system gives no values.
     pub fn measure(&mut self) -> Option<ComputerUse> {
         let end = Instant::now() + LIMIT;
+        if let Some(last) = &self.last {
+            // Each request counts for the limit of macOS, so this does not ask too early.
+            thread::sleep(MIN_TIME.saturating_sub(last.time.elapsed()));
+        }
         loop {
             let new = sys::computer()?;
             let old = *self.last.get_or_insert(new);
@@ -88,7 +104,7 @@ impl ComputerMeter {
                 self.last = Some(new);
                 return between(&old, &new);
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(MIN_TIME);
         }
     }
 }
@@ -106,8 +122,25 @@ fn between(old: &Reading, new: &Reading) -> Option<ComputerUse> {
     (busy + idle > 0).then_some(ComputerUse {
         cores: new.cores,
         busy_cores: share * new.cores as f64,
-        memory: new.memory,
+        memory: Memory {
+            pressure: pressure(old, new),
+            available: new.available,
+        },
     })
+}
+
+fn pressure(old: &Reading, new: &Reading) -> Pressure {
+    let (Some(old_waited), Some(waited)) = (old.waited, new.waited) else {
+        return new.pressure;
+    };
+    let limit = (new.time - old.time).mul_f64(MAX_WAIT);
+    if waited.1.saturating_sub(old_waited.1) >= limit {
+        Pressure::Critical
+    } else if waited.0.saturating_sub(old_waited.0) >= limit {
+        Pressure::High
+    } else {
+        Pressure::Normal
+    }
 }
 
 #[cfg(test)]
@@ -120,11 +153,39 @@ mod tests {
             busy,
             idle,
             cores: 10,
-            memory: Memory {
-                pressure: Pressure::Normal,
-                available: 1,
-            },
+            time: Instant::now(),
+            available: 1,
+            pressure: Pressure::Normal,
+            waited: None,
         }
+    }
+
+    #[test]
+    fn the_waits_for_memory_count_only_since_the_last_reading() {
+        let old = Reading {
+            waited: Some((Duration::from_secs(900), Duration::from_secs(800))),
+            ..reading(0, 0)
+        };
+        let after = |some, all| {
+            let (some, all) = (Duration::from_millis(some), Duration::from_millis(all));
+            let new = Reading {
+                time: old.time + Duration::from_secs(5),
+                waited: old.waited.map(|waited| (waited.0 + some, waited.1 + all)),
+                // The waits are more exact.
+                pressure: Pressure::Critical,
+                ..old
+            };
+            pressure(&old, &new)
+        };
+        assert_eq!(after(0, 0), Pressure::Normal);
+        assert_eq!(after(499, 0), Pressure::Normal);
+        assert_eq!(after(500, 499), Pressure::High);
+        assert_eq!(after(500, 500), Pressure::Critical);
+        let high = Reading {
+            pressure: Pressure::High,
+            ..reading(0, 0)
+        };
+        assert_eq!(pressure(&old, &high), Pressure::High, "no waits are known");
     }
 
     #[test]

@@ -55,7 +55,9 @@ The text above the chart describes the last measurement of the computer:
 - "The computer is busy": less than 10% of the cores are free, or the memory is low.
 - "The computer is overloaded": the memory is very low.
 
-On macOS, the system itself tells if the memory is low or very low. On Linux, the memory is low if some tasks waited for memory in 10% of the last 10 seconds. It is very low if all tasks waited at the same time for that long. If a Linux system does not measure these waits, the limits are 10% and 5% of available memory.
+On macOS, the system itself tells if the memory is low or very low. On Linux, the memory is low if some tasks waited for memory in 10% or more of the time since the last measurement. It is very low if all tasks waited at the same time for that long. If a Linux system does not measure these waits, the memory is low below 10% of available memory and very low below 5%.
+
+In a container with a limit for its cores or its memory, the window still shows the values of the whole computer.
 
 The list of finished jobs and the expected times use all jobs of the last 7 days.
 
