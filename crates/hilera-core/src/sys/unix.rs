@@ -217,7 +217,10 @@ impl Group {
     }
 
     /// Asks each process of the job to stop.
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        // "ps" can be slow, so groups can be gone since the last test. Their numbers can belong to
+        // other processes soon.
+        self.is_alive();
         self.send(Signal::TERM);
         // A suspended process handles the stop only after it continues.
         self.send(Signal::CONT);
@@ -226,8 +229,7 @@ impl Group {
     /// Ends each process of the job. A process cannot refuse this, but the system can. The result
     /// is false if the system refused it for the command.
     pub fn kill(&mut self) -> bool {
-        // "ps" can be slow, so groups can be gone since the last test. Their numbers can belong to
-        // other processes soon.
+        // As in `stop`.
         self.is_alive();
         self.killed = true;
         // This test comes first, because the command can change its user at any moment. If it
@@ -268,7 +270,8 @@ impl Group {
     ///
     /// After `kill`, it is also an error if the system refuses the signals only for the process of
     /// the command. Before that, the other processes of the group can still handle the stop, and
-    /// the command can end after them. For example, "sudo -u" waits for a script of this user.
+    /// the command can end after them. For example, "sudo -u" waits for a script of this user
+    /// that can be in the same group.
     pub fn cannot_stop(&mut self) -> Option<io::Error> {
         let alive = self.is_alive();
         if self.killed && self.command_refused() {
@@ -728,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn the_end_by_force_does_not_go_to_a_group_that_is_gone() {
+    fn a_stop_does_not_go_to_a_group_that_is_gone() {
         let _guard = crate::test_guard::starts_processes();
         let lock = File::open("/dev/null").unwrap();
         let (mut child, mut group) = start(&mut Command::new("true"), &lock).unwrap();
@@ -740,6 +743,7 @@ mod tests {
             },
             ..System::REAL
         });
+        group.stop();
         group.kill();
     }
 
