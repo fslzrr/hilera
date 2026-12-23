@@ -217,10 +217,6 @@ impl LoggedJob {
     pub fn run_time(&self) -> Option<Duration> {
         Duration::try_from_secs_f64(self.ended?.time - self.started?).ok()
     }
-
-    pub(crate) fn kind(&self) -> Option<&str> {
-        kind(&self.command)
-    }
 }
 
 /// `None` if a value is missing or not a number.

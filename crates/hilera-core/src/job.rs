@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     Queue, Used,
-    beside::{self, OVERRUN, Room},
+    beside::{self, Room},
     events,
     queue::{ActiveJob, Place},
     reason, say,
@@ -173,7 +173,18 @@ impl Job {
         signals: &Receiver<Signal>,
     ) -> io::Result<Option<Turn>> {
         let main = queue.open_lock(Place::Main)?;
-        let beside = queue.open_lock(Place::Beside)?;
+        // For example after "sudo", this file can belong to another user. Only an exclusive job
+        // needs it. The other jobs then use the main place.
+        let mut beside = match queue.open_lock(Place::Beside) {
+            Ok(lock) => Some(lock),
+            Err(error) if self.exclusive => return Err(error),
+            Err(error) => {
+                if room.take().is_some() {
+                    say!("{error}. The job cannot run beside the active job");
+                }
+                None
+            }
+        };
         // This job can hold the main lock while it still waits for the end of a job in the other
         // place. No short job can start there in the meantime, and no job of an older version.
         let mut has_main = false;
@@ -190,17 +201,18 @@ impl Job {
                 has_main = false;
             }
             let place = if has_main {
-                self.can_start(queue, &beside)?.then_some(Place::Main)
-            } else if let Some(room) = &mut room {
+                self.can_start(queue, beside.as_ref())?
+                    .then_some(Place::Main)
+            } else if let (Some(room), Some(beside)) = (&mut room, &beside) {
                 let is_next = queue.first_short(&tickets).is_some_and(|first| first == id);
-                (is_next && can_start_beside(queue, &beside, room)?).then_some(Place::Beside)
+                (is_next && can_start_beside(queue, beside, room)?).then_some(Place::Beside)
             } else {
                 None
             };
             if let Some(place) = place {
-                let (lock, second) = match place {
-                    Place::Main => (main, self.exclusive.then_some(beside)),
-                    Place::Beside => (beside, None),
+                let (lock, second) = match (place, beside.take()) {
+                    (Place::Beside, Some(beside)) => (beside, None),
+                    (_, beside) => (main, beside.filter(|_| self.exclusive)),
                 };
                 let turn = Turn {
                     place,
@@ -227,8 +239,8 @@ impl Job {
 
     /// Tells if this job can start in the main place, whose lock it has. An exclusive job also gets
     /// the lock of the other place.
-    fn can_start(&self, queue: &Queue, beside: &File) -> io::Result<bool> {
-        if self.exclusive {
+    fn can_start(&self, queue: &Queue, beside: Option<&File>) -> io::Result<bool> {
+        if let Some(beside) = beside.filter(|_| self.exclusive) {
             let is_alone = try_lock(beside)?;
             if is_alone {
                 queue.clear_active(Place::Beside);
@@ -237,7 +249,7 @@ impl Job {
         }
         // A short job that takes much longer than expected must not slow down the next job.
         let short = queue.active_job(Place::Beside);
-        Ok(short.is_none_or(|short| events::now() - short.since < OVERRUN.as_secs_f64()))
+        Ok(short.is_none_or(|short| beside::hold(events::now() - short.since) == 0.0))
     }
 }
 

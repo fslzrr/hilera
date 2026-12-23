@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use super::{Active, JobType, JobView};
-use crate::beside::SHORT;
+use crate::beside::{SHORT, hold};
 
 /// The number of earlier runs that an estimate usually needs.
 const MIN_RUNS: usize = 3;
@@ -70,9 +70,11 @@ pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Sche
     let mut next = Some(0.0);
     // When the job that runs beside the main place is over.
     let mut beside: f64 = 0.0;
+    let mut beside_ran = 0.0;
     for active in active {
         let left = |time: f64| (time - (now - active.job.started.unwrap_or(now))).max(0.0);
         if active.is_beside {
+            beside_ran = now - active.job.started.unwrap_or(now);
             beside = left(active.job.expected.unwrap_or(SHORT.as_secs_f64()));
         } else {
             next = active.job.expected.map(left);
@@ -83,6 +85,9 @@ pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Sche
         .map(|job| {
             if job.exclusive {
                 next = next.map(|next| next.max(beside));
+            } else {
+                // A short job that takes too long holds up the next job for some time.
+                next = next.map(|next| next.max(beside.min(next + hold(beside_ran + next))));
             }
             let start = next;
             next = next.zip(job.expected).map(|(start, time)| start + time);
@@ -193,6 +198,19 @@ mod tests {
         let plan = schedule(&[short], &waiting, 100.0);
         assert_eq!(plan.starts, [Some(0.0), Some(50.0)]);
         assert_eq!(plan.free, Some(60.0));
+    }
+
+    #[test]
+    fn a_short_job_that_takes_too_long_holds_up_the_next_start() {
+        let waiting = [job(None, Some(10.0))];
+        let start = |ran: f64, expected: f64| {
+            let short = active(job(Some(5000.0 - ran), Some(expected)), true);
+            schedule(&[short], &waiting, 5000.0).starts[0]
+        };
+        assert_eq!(start(60.0, 600.0), Some(0.0));
+        assert_eq!(start(180.0, 600.0), Some(420.0));
+        assert_eq!(start(600.0, 9000.0), Some(600.0), "at most 20 minutes");
+        assert_eq!(start(1300.0, 9000.0), Some(0.0));
     }
 
     #[test]

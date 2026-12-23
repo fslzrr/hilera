@@ -23,7 +23,7 @@ A short job does not wait for a long job if the computer has room for both. One 
 - From earlier runs: at least 2 of the last 5 runs of the same job passed, and none of these 5 runs took more than 60 seconds. A failed or canceled run that took longer counts too.
 - From the option `--short`. The queue ignores this option if the last run of the same job took more than 2 minutes. The job then shows a message.
 
-Two jobs are the same if they run in the same folder and have the same command, or the same name and the same script or tool. The queue uses only the jobs in the log.
+Two jobs are the same if they run in the same folder and have the same command, or the same name and the same script file. For a general tool such as `cargo`, the name is not enough. The queue uses only the jobs in the log.
 
 A short job starts beside the active job if all of these are true:
 
@@ -31,11 +31,11 @@ A short job starts beside the active job if all of these are true:
 - 25% of the CPU cores or more were free for the last 2 seconds.
 - The memory pressure is normal, and 2 GB of memory or more are available. If an earlier run of the short job used more than 2 GB, that much must be available.
 
-If more than one short job waits, they start in the order of the queue. A short job does not delay the next long job: when the active job ends, the next job starts, also if the short job still runs. A short job can still make the other job slower.
+If more than one short job waits, they start in the order of the queue. A short job does not delay the next long job in its first 2 minutes: when the active job ends, the next job starts, also if the short job still runs. A short job can still make the other job slower. The queue does not look at the folders, so do not use `--short` for a job that changes files that the active job uses.
 
-The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes, no new job starts beside it, and the next job waits until it ends. Its run time counts for the next estimate.
+The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes when the active job ends, the next job waits until the short job ends or until it ran for 20 minutes. Its run time counts for the next estimate.
 
-An exclusive job always runs alone. It waits until all active jobs end, and no other job starts before it ends. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
+An exclusive job always runs alone. It waits until all active jobs end, and no other job starts while it runs. While it waits for a long job, short jobs can still start beside that job. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
 
 To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
 
@@ -148,7 +148,7 @@ More details of the queue:
 - `cancel` cannot be the name of a job, unless an option such as `--low` comes before it.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
-- After `kill -9` of an active queue process, its command and the child processes keep the place of the job until they end. The next job for that place waits. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. For a job that ran beside another one, the file is `beside-lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
+- After `kill -9` of an active queue process, its command and the child processes keep the place of the job until they end. The next job for that place waits. The rules for a short job that takes too long also apply to such a command. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. For a job that ran beside another one, the file is `beside-lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
 The code that differs per operating system is in `crates/hilera-core/src/sys`.

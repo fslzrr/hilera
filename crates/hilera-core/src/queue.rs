@@ -202,10 +202,12 @@ impl Queue {
     }
 
     pub(crate) fn open_lock(&self, place: Place) -> io::Result<File> {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(self.paths.dir.join(place.lock_file()))
+        let path = self.paths.dir.join(place.lock_file());
+        let file = OpenOptions::new().append(true).create(true).open(&path);
+        file.map_err(|error| {
+            let text = format!("cannot write to {}: {}", path.display(), reason(&error));
+            io::Error::other(text)
+        })
     }
 
     /// Describes the active job in this place. The result holds the lock on the file.

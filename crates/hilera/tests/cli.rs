@@ -1019,8 +1019,53 @@ fn a_short_job_that_runs_too_long_gets_no_new_job_beside_it() {
 
     lock.lock().unwrap();
     active.unlock().unwrap();
-    let _active = queue.locked("beside-active", &text(now() - 60.0));
+    let mut active = queue.locked("beside-active", &text(now() - 60.0));
     assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+
+    // The wait has a limit.
+    active.unlock().unwrap();
+    active = queue.locked("beside-active", &text(now() - 1201.0));
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    drop(active);
+}
+
+#[test]
+fn a_job_that_waits_with_the_lock_keeps_the_order_and_shows_no_old_job() {
+    let queue = Queue::new();
+    // The file of a killed job whose command is over.
+    fs::write(queue.path("active"), "1\t1000000000.0\tkilled").unwrap();
+    let lock = queue.locked("beside-lock", "");
+    let text = format!("{}\t{:.6}\tslow", std::process::id(), now() - 125.0);
+    let _active = queue.locked("beside-active", &text);
+    let script = "echo $0 >> order";
+    let low = queue.start_waiting(&["--low", "low", "sh", "-c", script, "low"], "low");
+    some_polls();
+    assert_eq!(queue.status(), "active: slow (2 min)\nwaiting 1: low\n");
+    // The low job has the lock now, but it must give it to the normal job.
+    let normal = queue.start_waiting(&["normal", "sh", "-c", script, "normal"], "normal");
+    some_polls();
+    lock.unlock().unwrap();
+    assert_eq!(code(normal), Some(0));
+    assert_eq!(code(low), Some(0));
+    let order = fs::read_to_string(queue.path("order")).unwrap();
+    assert_eq!(order, "normal\nlow\n");
+}
+
+#[test]
+fn without_the_second_lock_only_an_exclusive_job_fails() {
+    let queue = Queue::new();
+    // Nobody can write to a folder as a file. This also works for root.
+    fs::create_dir(queue.path("beside-lock")).unwrap();
+    assert_eq!(queue.run(&["a job", "true"]).status.code(), Some(0));
+    for (option, exit) in [("--short", 0), ("--exclusive", 1)] {
+        let out = queue.run(&[option, "a job", "true"]);
+        assert_eq!(out.status.code(), Some(exit));
+        let text = stderr(&out);
+        assert!(
+            text.contains("cannot write to ") && text.contains("beside-lock: "),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1225,7 +1270,7 @@ fn a_nested_exclusive_job_tells_that_it_is_not_alone() {
 }
 
 #[test]
-fn without_free_cores_a_short_job_waits() {
+fn a_short_job_waits_while_the_active_job_is_new() {
     let queue = Queue::new();
     let long = queue.start_named(&[], "long");
     queue.until_file("long-runs");

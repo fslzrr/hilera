@@ -14,7 +14,10 @@ use crate::{
 pub(crate) const SHORT: Duration = Duration::from_secs(60);
 /// After this time, a short job takes much longer than expected. The queue never stops it, but it
 /// starts no other job beside it.
-pub(crate) const OVERRUN: Duration = Duration::from_secs(2 * 60);
+const OVERRUN: Duration = Duration::from_secs(2 * 60);
+/// After this time, other jobs start beside it again. Without this limit, a job that never ends would
+/// block the queue.
+const GIVE_UP: Duration = Duration::from_secs(20 * 60);
 /// The number of earlier runs that must pass before the queue knows that a job is short.
 const MIN_RUNS: usize = 2;
 /// Only the last runs count, because a job can change.
@@ -30,6 +33,16 @@ const FREE_MEMORY: u64 = 2_000_000_000;
 const MIN_AGE: f64 = 10.0;
 /// The CPU use must be low for this time. A build has short pauses that are not free room.
 const SAMPLE: Duration = Duration::from_secs(2);
+
+/// How long the next job must still wait for a short job that already ran for `ran` seconds. It is 0
+/// if the next job can start beside it.
+pub(crate) fn hold(ran: f64) -> f64 {
+    if ran < OVERRUN.as_secs_f64() {
+        0.0
+    } else {
+        (GIVE_UP.as_secs_f64() - ran).max(0.0)
+    }
+}
 
 /// Finds out if a job is short. `None` means that it is not, or that nobody knows it.
 pub(crate) fn room_for(job: &Job, folder: &str, paths: &Paths) -> Option<Room> {
@@ -73,20 +86,20 @@ pub(crate) fn room_for(job: &Job, folder: &str, paths: &Paths) -> Option<Room> {
 }
 
 /// The last runs of the same job, from old to new. A job is the same if it runs in the same folder
-/// with the same command, or with the same name and the same script. The type of a job or the script
-/// alone is not enough: their run times are very different.
+/// with the same command, or with the same name and the same script file. The type of a job or the
+/// script alone is not enough: their run times are very different. The same is true for the name with
+/// a general tool, for example "cargo fmt" and "cargo test".
 fn last_runs<'a>(
     jobs: &'a [LoggedJob],
     name: &str,
     folder: &str,
     command: &[String],
 ) -> Vec<&'a LoggedJob> {
+    let script = script(command);
     let is_same = |job: &&LoggedJob| {
         job.folder == folder
             && (job.command == command
-                || job.name == name
-                    && job.kind().is_some()
-                    && job.kind() == crate::history::kind(command))
+                || job.name == name && script.is_some() && self::script(&job.command) == script)
     };
     let end = |job: &LoggedJob| job.ended.map_or(0.0, |end| end.time);
     let mut runs: Vec<_> = jobs
@@ -96,6 +109,15 @@ fn last_runs<'a>(
         .collect();
     runs.sort_by(|a, b| end(a).total_cmp(&end(b)));
     runs.split_off(runs.len().saturating_sub(LAST_RUNS))
+}
+
+/// The name of the script file that a command runs. A text for "sh -c" is not a script file.
+fn script(command: &[String]) -> Option<&str> {
+    const ENDS: [&str; 8] = [".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".mjs"];
+    let kind = crate::history::kind(command)?;
+    let is_file = |word: &String| word.ends_with(kind) && !word.contains(char::is_whitespace);
+    let is_script = ENDS.iter().any(|end| kind.ends_with(end)) && command.iter().any(is_file);
+    is_script.then_some(kind)
 }
 
 /// A failed or stopped run can be shorter than usual, so it is no evidence for a short job. But if
@@ -241,6 +263,46 @@ mod tests {
         assert!(!is_same("lint", "/b", "sh lint.sh"));
         assert!(!is_same("lint", "/a", "sh all.sh"));
         assert!(!is_same("other", "/a", "sh lint.sh --all"));
+    }
+
+    #[test]
+    fn the_same_name_with_a_general_tool_is_not_the_same_job() {
+        let is_same = |old: &str, new: &[&str]| {
+            let new: Vec<_> = new.iter().map(|word| word.to_string()).collect();
+            let jobs = [run("review", "/a", old, 1.0, 0)];
+            !last_runs(&jobs, "review", "/a", &new).is_empty()
+        };
+        assert!(!is_same("cargo fmt", &["cargo", "test"]));
+        assert!(is_same("cargo fmt", &["cargo", "fmt"]));
+        assert!(!is_same("python3.12 a.py", &["python3.12", "b.py"]));
+        assert!(is_same("/x/a.py 1", &["./a.py", "2"]));
+        assert!(!is_same("sh x/a.sh", &["sh", "-c", "make; x/a.sh"]));
+    }
+
+    #[test]
+    fn a_short_job_holds_the_next_job_only_for_a_limited_time() {
+        assert_eq!(hold(119.0), 0.0);
+        assert_eq!(hold(120.0), 1080.0);
+        assert_eq!(hold(1199.0), 1.0);
+        assert_eq!(hold(9999.0), 0.0);
+    }
+
+    #[test]
+    fn a_measurement_needs_an_active_job_that_is_not_new() {
+        let mut room = Room {
+            always: false,
+            memory: u64::MAX,
+            meter: None,
+        };
+        let old = now() - MIN_AGE - 1.0;
+        assert!(!room.is_free(old));
+        assert!(room.meter.is_some(), "the measurement began");
+        std::thread::sleep(SAMPLE);
+        assert!(!room.is_free(old), "no computer has this much memory");
+        assert!(!room.is_free(now()));
+        assert!(room.meter.is_none());
+        room.always = true;
+        assert!(room.is_free(now()));
     }
 
     #[test]
