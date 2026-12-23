@@ -8,8 +8,8 @@ use gpui::{
     MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 use hilera_core::{
-    End, Paths, Used,
-    dashboard::{Active, JobType, JobView, LoadPoint, Outside, Snapshot, Step, Thread, Usage},
+    ComputerUse, End, Memory, Paths, Pressure, Used,
+    dashboard::{Active, ComputerPoint, JobType, JobView, Outside, Snapshot, Step, Thread, Usage},
     now,
 };
 
@@ -90,9 +90,16 @@ fn sample() -> Snapshot {
         };
         finished(n + 10, now - 420.0 - 400.0 * n as f64, 180.0, code)
     });
-    let load = |n: i32| LoadPoint {
+    let point = |n: i32| ComputerPoint {
         time: now - 5.0 * f64::from(n),
-        load: 9.0 + 7.0 * (f64::from(n) / 25.0).sin() + f64::from(n % 3),
+        used: ComputerUse {
+            cores: 10,
+            busy_cores: (6.0 + 5.0 * (f64::from(n) / 25.0).sin() + f64::from(n % 3)).min(10.0),
+            memory: Memory {
+                pressure: Pressure::High,
+                available: 1_500_000_000,
+            },
+        },
     };
     Snapshot {
         active: Some(Active {
@@ -117,12 +124,11 @@ fn sample() -> Snapshot {
             thread: None,
         }],
         // The computer slept for some minutes.
-        loads: (0..300)
+        computer: (0..300)
             .rev()
             .filter(|n| !(120..160).contains(n))
-            .map(load)
+            .map(point)
             .collect(),
-        cores: 10,
         log_error: Some("Permission denied".into()),
     }
 }

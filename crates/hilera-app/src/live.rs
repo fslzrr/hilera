@@ -22,7 +22,7 @@ use hilera_core::{
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// How often the thread measures the load and looks for builds outside the queue.
+/// How often the thread measures the computer and looks for builds outside the queue.
 const MEASURE: Duration = Duration::from_secs(5);
 /// The start or the end of a job changes more than one file. The thread waits for all of them.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -250,8 +250,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert_eq!(next().loads.len(), 0);
-        assert_eq!(next().loads.len(), 1);
+        assert_eq!(next().computer.len(), 0);
+        assert_eq!(next().computer.len(), 1);
 
         // No process has this number, so this job was killed.
         let now = hilera_core::now();
@@ -263,7 +263,7 @@ mod tests {
         let snapshot = next();
         assert_eq!(snapshot.finished[0].name, "a job");
         assert_eq!(
-            snapshot.loads.len(),
+            snapshot.computer.len(),
             1,
             "it came before the next measurement"
         );
