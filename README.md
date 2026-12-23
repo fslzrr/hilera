@@ -43,6 +43,44 @@ To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
 - `always`: a short job does not measure the computer before it starts.
 - `never`: a job never starts beside another one. A short job of another caller can still start beside it.
 
+## Cores of a job
+
+The queue tells each job how many CPU cores it can use. The variable `HILERA_CORES` has this number:
+
+| Job | Cores |
+| --- | --- |
+| A job that runs alone, also with `--short` or `--exclusive` | all |
+| A long job while a short job runs beside it | all |
+| A short job that starts beside the active job | a quarter, rounded up |
+
+For example, a short job beside another one gets 3 of 10 cores. A quarter is also the part of the cores that must be free before such a job starts.
+
+A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore gets all cores: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
+
+The number is only a request. The queue does not stop a command that uses more cores.
+
+The queue also sets `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` to this number. A `cargo build` or `cargo test` in the queue therefore uses it without a change of the command. `CARGO_BUILD_JOBS` replaces the value `build.jobs` of a Cargo configuration file.
+
+If the caller already set one of these variables, its value stays. To choose the number for one job, set `HILERA_CORES` before the call. The other two variables then get that number too:
+
+```sh
+HILERA_CORES=4 hilera "<job>" cargo build
+```
+
+`xcodebuild` does not know these variables, so a script must pass the value. The second part of the first line is for a run outside the queue:
+
+```sh
+cores=${HILERA_CORES:-$(getconf _NPROCESSORS_ONLN)}
+xcodebuild build-for-testing -scheme "<scheme>" -destination "id=<device ID>" -jobs "$cores"
+
+workers=$((cores / 3))
+[ "$workers" -ge 1 ] || workers=1
+xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>" \
+  -parallel-testing-enabled YES -parallel-testing-worker-count "$workers"
+```
+
+`-jobs` limits only the build tasks, not the tests. Each test worker for iOS has its own simulator, which uses more than one core and a lot of memory. The example therefore starts one worker for each 3 cores. This is 3 workers for 10 cores, and 1 worker for a short job beside another one. Measure your tests to find a better number.
+
 ## Files
 
 - `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Install" tells you how to build it.

@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::{
     Queue, Used,
     beside::{self, Room},
-    events,
+    cores, events,
     queue::{ActiveJob, Place},
     reason, say,
     sys::{self, Group},
@@ -117,7 +117,11 @@ impl Job {
         }
         let mut stopped = false;
         let mut used = None;
-        let code = match sys::start(self.command().env("HILERA_HELD", held), &turn.lock) {
+        let mut command = self.command();
+        command
+            .env("HILERA_HELD", held)
+            .envs(cores::variables(turn.place));
+        let code = match sys::start(&mut command, &turn.lock) {
             Ok((mut child, mut group)) => {
                 let measurement = Measurement::start();
                 thread::spawn(move || sender.send(Signal::Ended(child.wait())));
