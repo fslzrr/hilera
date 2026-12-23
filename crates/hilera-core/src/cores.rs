@@ -1,23 +1,40 @@
 //! Tells a job how many cores it can use. This is only a request: nothing stops a command that uses
 //! more cores.
 
-use std::{env, ffi::OsString, thread};
+use std::{env, ffi::OsStr, thread};
 
 use crate::{beside::FREE_CORES, queue::Place, say};
 
 /// The number of cores for a job. A script can read it.
 const CORES: &str = "HILERA_CORES";
-/// Variables with the same number, for tools that otherwise use all cores. A tool that runs one task
-/// at a time without its variable, for example "make", does not belong here: the variable would give
-/// it more tasks and not fewer.
-const TOOLS: [&str; 2] = ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"];
+/// Cargo reads its number of build tasks from this variable, and otherwise uses all cores.
+///
+/// Two similar variables are not here. "make" runs one task at a time without `MAKEFLAGS`, so the
+/// variable would give it more tasks and not fewer. `RUST_TEST_THREADS` would win over the
+/// configuration file of a project whose tests must not run at the same time, and they would fail.
+const CARGO: &str = "CARGO_BUILD_JOBS";
 
-/// The variables for the command of a job that starts in this place. A variable that the caller set
-/// is not in the result, so the command gets the value of the caller.
-pub(crate) fn variables(place: Place) -> Vec<(&'static str, String)> {
+/// The number of cores that the caller chose for this job. A wrong value shows a message.
+pub(crate) fn chosen() -> Option<usize> {
+    let value = env::var_os(CORES).filter(|value| !value.is_empty())?;
+    let cores = parse(&value);
+    if cores.is_none() {
+        let value = value.to_string_lossy();
+        say!("ignores {CORES}={value}. Use a number above 0");
+    }
+    cores
+}
+
+fn parse(value: &OsStr) -> Option<usize> {
+    value.to_str()?.parse().ok().filter(|cores| *cores > 0)
+}
+
+/// The variables for the command of a job that starts in this place. `chosen` is the number of the
+/// caller.
+pub(crate) fn variables(place: Place, chosen: Option<usize>) -> Vec<(&'static str, String)> {
     // Cargo uses the same number. On Linux, it includes the limits for this process.
     let all = thread::available_parallelism().map_or(1, usize::from);
-    choose(share(place, all), |name| env::var_os(name))
+    choose(place, all, chosen, env::var_os(CARGO).is_some())
 }
 
 /// How many of `all` cores a job in this place can use.
@@ -32,29 +49,20 @@ fn share(place: Place, all: usize) -> usize {
     }
 }
 
-fn choose(cores: usize, caller: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, String)> {
-    let mut variables = Vec::new();
-    let mut cores = cores.to_string();
-    match caller(CORES).filter(|value| !value.is_empty()) {
-        Some(value) => match value.to_str().and_then(|text| text.parse().ok()) {
-            Some(1usize..) => cores = value.to_string_lossy().into_owned(),
-            _ => {
-                say!(
-                    "ignores {CORES}={}. Use a number above 0",
-                    value.to_string_lossy()
-                );
-                variables.push((CORES, cores.clone()));
-            }
-        },
-        None => variables.push((CORES, cores.clone())),
+/// `has_cargo` tells if the caller set the variable of Cargo. That value stays.
+fn choose(
+    place: Place,
+    all: usize,
+    chosen: Option<usize>,
+    has_cargo: bool,
+) -> Vec<(&'static str, String)> {
+    let cores = chosen.unwrap_or_else(|| share(place, all));
+    let mut variables = vec![(CORES, cores.to_string())];
+    // The variable wins over the configuration file of a project. All cores are the default of
+    // Cargo, so the variable would then only hide a lower number in that file.
+    if !has_cargo && (chosen.is_some() || cores < all) {
+        variables.push((CARGO, cores.to_string()));
     }
-    let is_free = |name: &&str| caller(name).is_none();
-    variables.extend(
-        TOOLS
-            .into_iter()
-            .filter(is_free)
-            .map(|n| (n, cores.clone())),
-    );
     variables
 }
 
@@ -71,26 +79,30 @@ mod tests {
     }
 
     #[test]
-    fn a_value_of_the_caller_stays() {
-        let chosen = |set: &[(&str, &str)]| {
-            let value = |name: &str| set.iter().find(|(set, _)| *set == name);
-            let chosen = choose(8, |name| value(name).map(|(_, value)| value.into()));
-            let text = chosen.iter().map(|(name, value)| format!("{name}={value}"));
+    fn cargo_gets_a_number_only_if_it_differs_from_its_default_or_the_caller_chose_it() {
+        let text = |place, chosen, has_cargo| {
+            let variables = choose(place, 8, chosen, has_cargo);
+            let text = variables.iter().map(|(name, n)| format!("{name}={n}"));
             text.collect::<Vec<_>>().join(" ")
         };
-        let all = "HILERA_CORES=8 CARGO_BUILD_JOBS=8 RUST_TEST_THREADS=8";
-        assert_eq!(chosen(&[]), all);
-        assert_eq!(
-            chosen(&[("CARGO_BUILD_JOBS", "2")]),
-            "HILERA_CORES=8 RUST_TEST_THREADS=8"
-        );
-        // The tools follow the number of the caller.
-        assert_eq!(
-            chosen(&[("HILERA_CORES", "5"), ("RUST_TEST_THREADS", "1")]),
-            "CARGO_BUILD_JOBS=5"
-        );
-        for bad in ["", "0", "-1", "many"] {
-            assert_eq!(chosen(&[("HILERA_CORES", bad)]), all, "{bad}");
+        let both = |n| format!("HILERA_CORES={n} CARGO_BUILD_JOBS={n}");
+        assert_eq!(text(Place::Main, None, false), "HILERA_CORES=8");
+        assert_eq!(text(Place::Beside, None, false), both(2));
+        assert_eq!(text(Place::Beside, None, true), "HILERA_CORES=2");
+        for place in Place::ALL {
+            assert_eq!(text(place, Some(5), false), both(5));
+            assert_eq!(text(place, Some(8), false), both(8));
+            assert_eq!(text(place, Some(5), true), "HILERA_CORES=5");
+        }
+    }
+
+    #[test]
+    fn the_number_of_the_caller_must_be_above_0() {
+        assert_eq!(parse(OsStr::new("5")), Some(5));
+        // A shell reads a number that starts with 0 in another way, so the command gets "8".
+        assert_eq!(parse(OsStr::new("08")), Some(8));
+        for bad in ["0", "-1", "many", "2.5"] {
+            assert_eq!(parse(OsStr::new(bad)), None, "{bad}");
         }
     }
 }

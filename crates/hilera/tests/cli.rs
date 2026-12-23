@@ -36,7 +36,6 @@ impl Queue {
             .env_remove("HILERA_HELD")
             .env_remove("HILERA_CORES")
             .env_remove("CARGO_BUILD_JOBS")
-            .env_remove("RUST_TEST_THREADS")
             // The other tests use the computer too, so a measurement has no fixed result.
             .env("HILERA_BESIDE", "always")
             .stdout(Stdio::piped())
@@ -1294,10 +1293,20 @@ fn a_short_job_waits_while_the_active_job_is_new() {
 }
 
 /// Prints the numbers of cores that a job gets.
-const PRINT_CORES: &str = "echo $HILERA_CORES $CARGO_BUILD_JOBS $RUST_TEST_THREADS";
+const PRINT_CORES: &str = "echo $HILERA_CORES ${CARGO_BUILD_JOBS-none}";
 
 fn all_cores() -> usize {
     available_parallelism().unwrap().get()
+}
+
+/// What `PRINT_CORES` prints for a short job beside another one. With 1 core, it gets all cores.
+fn quarter() -> String {
+    let (all, part) = (all_cores(), all_cores().div_ceil(4));
+    if part < all {
+        format!("{part} {part}\n")
+    } else {
+        format!("{all} none\n")
+    }
 }
 
 fn stdout(out: &Output) -> String {
@@ -1311,21 +1320,20 @@ fn a_job_knows_how_many_cores_it_can_use() {
     let all = all_cores();
     for options in [&[][..], &["--short"], &["--exclusive"]] {
         let out = queue.run(&[options, &print].concat());
-        assert_eq!(stdout(&out), format!("{all} {all} {all}\n"), "{options:?}");
+        assert_eq!(stdout(&out), format!("{all} none\n"), "{options:?}");
     }
 
     let long = queue.start_named(&[], "long");
     queue.until_file("long-runs");
     let out = queue.run(&[&["--short"], &print[..]].concat());
-    let part = all.div_ceil(4);
-    assert_eq!(stdout(&out), format!("{part} {part} {part}\n"));
+    assert_eq!(stdout(&out), quarter());
 
     // The next job in the main place gets all cores, also while the short job still runs.
     let short = queue.start_named(&["--short"], "short");
     queue.until_file("short-runs");
     queue.finish("long", long);
     let out = queue.run(&print);
-    assert_eq!(stdout(&out), format!("{all} {all} {all}\n"));
+    assert_eq!(stdout(&out), format!("{all} none\n"));
     assert!(queue.status().contains("active: short"));
     queue.finish("short", short);
 }
@@ -1339,11 +1347,13 @@ fn the_cores_that_the_caller_set_stay() {
     };
     let all = all_cores();
     let out = run("CARGO_BUILD_JOBS", "77");
-    assert_eq!(stdout(&out), format!("{all} 77 {all}\n"));
-    assert_eq!(stdout(&run("HILERA_CORES", "77")), "77 77 77\n");
+    assert_eq!(stdout(&out), format!("{all} 77\n"));
+    assert_eq!(stdout(&run("HILERA_CORES", "077")), "77 77\n");
+    assert_eq!(stdout(&run("HILERA_CORES", "")), format!("{all} none\n"));
     let out = run("HILERA_CORES", "0");
-    assert_eq!(stdout(&out), format!("{all} {all} {all}\n"));
-    assert!(stderr(&out).contains("ignores HILERA_CORES=0"));
+    assert_eq!(stdout(&out), format!("{all} none\n"));
+    let text = "hilera: ignores HILERA_CORES=0. Use a number above 0\n";
+    assert!(stderr(&out).starts_with(text), "before the wait");
 }
 
 #[test]
@@ -1354,8 +1364,7 @@ fn a_nested_job_keeps_the_cores_of_the_outer_job() {
     let inner = env!("CARGO_BIN_EXE_hilera");
     let nested = [inner, "--exclusive", "inner", "sh", "-c", PRINT_CORES];
     let out = queue.run(&[&["--short", "outer"], &nested[..]].concat());
-    let part = all_cores().div_ceil(4);
-    assert_eq!(stdout(&out), format!("{part} {part} {part}\n"));
+    assert_eq!(stdout(&out), quarter());
     queue.finish("long", long);
 }
 
@@ -1370,8 +1379,6 @@ fn cargo_uses_the_cores_of_the_job_without_a_change_of_the_command() {
     let script =
         r#"fn main() { std::fs::write("jobs", std::env::var("NUM_JOBS").unwrap()).unwrap() }"#;
     fs::write(queue.path("build.rs"), script).unwrap();
-    let long = queue.start_named(&[], "long");
-    queue.until_file("long-runs");
     let build = |cores: Option<&str>| {
         let mut command = queue.command(&["--short", "build", env!("CARGO"), "build"]);
         command.env("CARGO_TARGET_DIR", queue.path("target"));
@@ -1382,6 +1389,15 @@ fn cargo_uses_the_cores_of_the_job_without_a_change_of_the_command() {
         fs::remove_dir_all(queue.path("target")).unwrap();
         jobs
     };
+    assert_eq!(build(None), all_cores().to_string());
+    // A job with all cores keeps the number of the project.
+    fs::create_dir(queue.path(".cargo")).unwrap();
+    fs::write(queue.path(".cargo/config.toml"), "[build]\njobs = 5\n").unwrap();
+    assert_eq!(build(None), "5");
+    fs::remove_dir_all(queue.path(".cargo")).unwrap();
+
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
     assert_eq!(build(None), all_cores().div_ceil(4).to_string());
     assert_eq!(build(Some("7")), "7");
     queue.finish("long", long);

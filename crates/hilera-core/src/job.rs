@@ -89,6 +89,8 @@ impl Job {
 
         let folder = env::current_dir().unwrap_or_default();
         let folder = folder.to_string_lossy();
+        // The user sees a message about a wrong value before the wait.
+        let cores = cores::chosen();
         let room = beside::room_for(self, &folder, &queue.paths);
         let ticket = queue.add_ticket(&self.name, self.low, room.is_some())?;
         let mut record = Record::queued(queue, self, &folder, room.is_some(), &ticket.id);
@@ -120,7 +122,7 @@ impl Job {
         let mut command = self.command();
         command
             .env("HILERA_HELD", held)
-            .envs(cores::variables(turn.place));
+            .envs(cores::variables(turn.place, cores));
         let code = match sys::start(&mut command, &turn.lock) {
             Ok((mut child, mut group)) => {
                 let measurement = Measurement::start();
