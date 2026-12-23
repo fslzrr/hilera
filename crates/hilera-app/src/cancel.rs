@@ -197,6 +197,7 @@ mod tests {
                 pid: Some(pid),
                 name: "a job".into(),
                 low: false,
+                exclusive: false,
                 job_type: JobType::Other,
                 folder: String::new(),
                 command: String::new(),
@@ -367,11 +368,12 @@ mod tests {
         };
         let active = Active {
             job: job.clone(),
+            is_beside: false,
             has_queue: true,
             usage: None,
             steps: Vec::new(),
         };
-        assert_eq!(show(Some(active)), failed);
-        assert_eq!(show(None), None);
+        assert_eq!(show(vec![active]), failed);
+        assert_eq!(show(Vec::new()), None);
     }
 }

@@ -1,5 +1,6 @@
 //! The code that the command-line tool and the app share.
 
+mod beside;
 mod cancel;
 mod computer;
 pub mod dashboard;
@@ -15,7 +16,7 @@ pub use cancel::Entry;
 pub use computer::{ComputerMeter, ComputerUse, Memory, Pressure};
 pub use events::now;
 pub use history::{End, History, LoggedJob};
-pub use job::Job;
+pub use job::{HELD_ALONE, Job};
 pub use paths::Paths;
 pub use queue::Queue;
 pub use usage::Used;

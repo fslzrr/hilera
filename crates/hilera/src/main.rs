@@ -10,7 +10,7 @@ use std::{
 #[cfg(feature = "app")]
 use std::{path, process::Command, time::Duration};
 
-use hilera_core::{Entry, Job, Paths, Queue, reason, say, sys};
+use hilera_core::{Entry, HELD_ALONE, Job, Paths, Queue, reason, say, sys};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
@@ -29,6 +29,12 @@ fn main() -> ExitCode {
         _ => match job(args) {
             // The job that called this one already has the place in the queue.
             Some(job) if is_held() => {
+                if job.exclusive && env::var_os("HILERA_HELD").is_none_or(|v| v != HELD_ALONE) {
+                    say!(
+                        "\"{}\" is not exclusive, because it runs in a job without --exclusive",
+                        job.name
+                    );
+                }
                 let error = sys::replace(&mut job.command());
                 Ok(job.cannot_run(&error))
             }
@@ -46,16 +52,27 @@ fn main() -> ExitCode {
 fn wrong_use() -> u8 {
     let _ = writeln!(
         io::stderr(),
-        "Use: hilera [--low] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard  |  hilera app"
+        "Use: hilera [--low] [--short | --exclusive] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard  |  hilera app"
     );
     2
 }
 
 fn job(args: Vec<OsString>) -> Option<Job> {
     let mut args = args.into_iter().peekable();
-    let low = args.next_if(|arg| arg == "--low").is_some();
+    let (mut low, mut short, mut exclusive) = (false, false, false);
+    while let Some(option) = args.peek() {
+        match option.to_str() {
+            Some("--low") => low = true,
+            Some("--short") => short = true,
+            Some("--exclusive") => exclusive = true,
+            _ => break,
+        }
+        args.next();
+    }
     Some(Job {
         low,
+        short,
+        exclusive,
         name: args.next()?.to_string_lossy().into_owned(),
         program: args.next()?,
         args: args.collect(),
@@ -67,8 +84,14 @@ fn is_held() -> bool {
 }
 
 fn status(queue: &Queue) -> io::Result<()> {
-    let active = queue.active();
-    let mut text = format!("active: {}\n", active.as_deref().unwrap_or("nothing"));
+    let mut active = queue.active();
+    if active.is_empty() {
+        active.push("nothing".into());
+    }
+    let mut text: String = active
+        .iter()
+        .map(|job| format!("active: {job}\n"))
+        .collect();
     for (n, name) in queue.waiting()?.iter().enumerate() {
         text += &format!("waiting {}: {name}\n", n + 1);
     }

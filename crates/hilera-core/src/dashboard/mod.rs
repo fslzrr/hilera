@@ -25,7 +25,7 @@ pub use text::{clock, duration};
 use crate::{
     ComputerMeter, History, LoggedJob, Paths, Queue,
     events::now,
-    queue::{ActiveJob, ticket_pid, ticket_start},
+    queue::{ActiveJob, Place, ticket_pid, ticket_start},
     reason,
     sys::{self, Process},
     usage::Meter,
@@ -46,15 +46,15 @@ pub struct Dashboard {
     lookup: Lookup,
     /// The state of the queue files that `snapshot` shows, and the time when it read them.
     shown: Option<(State, Instant)>,
-    /// The folder of the active job. The home folder is not replaced.
-    active_folder: String,
+    /// The folder of each active job. The home folder is not replaced.
+    active_folders: Vec<String>,
     /// The jobs without an end that do not wait or run, but whose process still exists, and the time
     /// when this list changed. The next event of such a job or the end of its process comes soon.
     /// But after a restart of the computer, the process number can belong to another process.
     gap: (Vec<String>, Instant),
     computer: ComputerMeter,
-    /// Measures the active job.
-    meter: Option<ActiveMeter>,
+    /// One for each active job that has a queue process.
+    meters: Vec<ActiveMeter>,
     snapshot: Snapshot,
 }
 
@@ -70,14 +70,15 @@ struct ActiveMeter {
 #[derive(Debug, Clone, PartialEq)]
 struct State {
     log_error: Option<String>,
-    active: Option<ActiveJob>,
+    active: Vec<ActiveJob>,
     tickets: Vec<String>,
 }
 
 /// All facts at one moment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
-    pub active: Option<Active>,
+    /// Two jobs at most. A short job that runs beside another one comes last.
+    pub active: Vec<Active>,
     /// The waiting jobs in the order in which they run.
     pub waiting: Vec<JobView>,
     /// The jobs of the last 7 days that do not wait or run. The last one that ended comes first.
@@ -95,6 +96,8 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Active {
     pub job: JobView,
+    /// It is a short job that started beside another one.
+    pub is_beside: bool,
     /// False after "kill -9" of the queue process, while the command of the job still runs.
     pub has_queue: bool,
     /// `None` if `has_queue` is false or if nothing was measured yet.
@@ -148,10 +151,10 @@ impl Dashboard {
             queue: Queue::open(paths),
             lookup: Lookup::new(home),
             shown: None,
-            active_folder: String::new(),
+            active_folders: Vec::new(),
             gap: (Vec::new(), Instant::now()),
             computer: ComputerMeter::new(),
-            meter: None,
+            meters: Vec::new(),
             snapshot: Snapshot::default(),
         }
     }
@@ -182,11 +185,9 @@ impl Dashboard {
             tickets: self.queue.tickets()?,
             // A job that starts writes "active" before it removes its ticket. So this reads "active"
             // after the tickets. It can see a job twice, but it cannot miss one.
-            active: self.queue.active_job(),
+            active: self.queue.active_jobs(),
         };
-        if let Some(active) = &state.active
-            && active.is_alive
-        {
+        for active in state.active.iter().filter(|active| active.is_alive) {
             state
                 .tickets
                 .retain(|id| ticket_pid(id) != Some(active.pid));
@@ -204,7 +205,11 @@ impl Dashboard {
     }
 
     fn read_jobs(&mut self, state: &State, now: f64) {
-        let active = state.active.as_ref().map(|active| self.active_job(active));
+        let active: Vec<_> = state
+            .active
+            .iter()
+            .map(|active| self.active_job(active))
+            .collect();
         let waiting: Vec<_> = state
             .tickets
             .iter()
@@ -238,24 +243,22 @@ impl Dashboard {
         }
         finished.sort_by(|a, b| b.last_time().total_cmp(&a.last_time()));
 
-        self.active_folder = active
-            .as_ref()
-            .map_or_else(String::new, |job| self.folder(job));
+        self.active_folders = active.iter().map(|job| self.folder(job)).collect();
         self.snapshot.log_error = state.log_error.clone();
-        let has_queue = state.active.as_ref().is_some_and(|active| active.is_alive);
-        let old = self.snapshot.active.take();
-        self.snapshot.active = active.map(|job| {
+        let old = std::mem::take(&mut self.snapshot.active);
+        let active = active.into_iter().zip(&state.active).map(|(job, file)| {
             let job = self.with_live_facts(job, &finished);
             // The next measurement brings new values.
-            let old = old.filter(|old| old.job.id == job.id);
-            let (usage, steps) = old.map_or((None, Vec::new()), |old| (old.usage, old.steps));
+            let old = old.iter().find(|old| old.job.id == job.id);
             Active {
                 job,
-                has_queue,
-                usage: usage.filter(|_| has_queue),
-                steps,
+                is_beside: file.place == Place::Beside,
+                has_queue: file.is_alive,
+                usage: old.and_then(|old| old.usage).filter(|_| file.is_alive),
+                steps: old.map_or_else(Vec::new, |old| old.steps.clone()),
             }
         });
+        self.snapshot.active = active.collect();
         self.snapshot.waiting = waiting
             .into_iter()
             .map(|job| self.with_live_facts(job, &finished))
@@ -301,6 +304,7 @@ impl Dashboard {
             pid: Some(pid),
             name: name.into(),
             low,
+            exclusive: false,
             job_type: JobType::of(name, ""),
             folder: self.lookup.short(&folder),
             command: String::new(),
@@ -334,7 +338,7 @@ impl Dashboard {
         }
     }
 
-    /// Measures the use of the computer, what the active job uses, its steps, and the builds
+    /// Measures the use of the computer, what the active jobs use, their steps, and the builds
     /// outside the queue. No file tells about a change of these, so call it every few seconds.
     pub fn measure(&mut self) {
         // This can wait for a moment, so it comes before the time.
@@ -353,60 +357,72 @@ impl Dashboard {
         if let Ok(processes) = sys::processes() {
             self.use_processes(&processes);
         }
-        if let Some(active) = &mut self.snapshot.active {
+        for (active, folder) in self.snapshot.active.iter_mut().zip(&self.active_folders) {
             let since = active.job.started.unwrap_or(active.job.queued);
-            active.steps = steps(Path::new(&self.active_folder), since);
+            // Two jobs in the same folder would both show the steps of one of them.
+            active.steps = if active.is_beside {
+                Vec::new()
+            } else {
+                steps(Path::new(folder), since)
+            };
         }
     }
 
     fn measure_active(&mut self, now: f64) {
-        let Some(active) = &mut self.snapshot.active else {
-            self.meter = None;
-            return;
-        };
-        let since = active.job.started.unwrap_or(active.job.queued);
-        let Some(pid) = active.job.pid.filter(|_| active.has_queue) else {
-            self.meter = None;
-            return;
-        };
-        let job = (pid, since);
-        let old = self.meter.take().filter(|old| old.job == job);
-        let mut active_meter = old.unwrap_or_else(|| ActiveMeter {
-            job,
-            meter: Meter::new(pid, since),
-            time: since,
-        });
-        let meter = &mut active_meter.meter;
-        let before = meter.cpu_time;
-        meter.measure();
-        // The clock can go back, and two measurements can be close to each other.
-        let seconds = (now - active_meter.time).max(0.1);
-        active.usage = Some(Usage {
-            // The time of a process that ends at this moment can be missing until the next
-            // measurement.
-            cpu: (100.0 * (meter.cpu_time - before) / seconds).max(0.0),
-            memory: meter.memory,
-        });
-        active_meter.time = now;
-        self.meter = Some(active_meter);
+        let mut old = std::mem::take(&mut self.meters);
+        for active in &mut self.snapshot.active {
+            let since = active.job.started.unwrap_or(active.job.queued);
+            let Some(pid) = active.job.pid.filter(|_| active.has_queue) else {
+                continue;
+            };
+            let job = (pid, since);
+            let known = old.iter().position(|old| old.job == job);
+            let mut active_meter = known.map_or_else(
+                || ActiveMeter {
+                    job,
+                    meter: Meter::new(pid, since),
+                    time: since,
+                },
+                |place| old.swap_remove(place),
+            );
+            let meter = &mut active_meter.meter;
+            let before = meter.cpu_time;
+            meter.measure();
+            // The clock can go back, and two measurements can be close to each other.
+            let seconds = (now - active_meter.time).max(0.1);
+            active.usage = Some(Usage {
+                // The time of a process that ends at this moment can be missing until the next
+                // measurement.
+                cpu: (100.0 * (meter.cpu_time - before) / seconds).max(0.0),
+                memory: meter.memory,
+            });
+            active_meter.time = now;
+            self.meters.push(active_meter);
+        }
     }
 
     fn use_processes(&mut self, processes: &[Process]) {
-        let active = self.snapshot.active.as_ref();
-        let active_pid = active.filter(|a| a.has_queue).and_then(|a| a.job.pid);
+        let active = &self.snapshot.active;
+        let with_queue = active.iter().filter(|active| active.has_queue);
+        let members: HashSet<_> = with_queue
+            .filter_map(|active| active.job.pid)
+            .flat_map(|pid| family(processes, pid))
+            .collect();
         // After "kill -9" of the queue process, nothing connects the processes of the job with it.
         // The folder is the only sign that a build belongs to the job.
-        let orphan_folder = active
-            .filter(|a| !a.has_queue && !self.active_folder.is_empty())
-            .map(|_| PathBuf::from(&self.active_folder));
-        let members = active_pid.map_or_else(HashSet::new, |pid| family(processes, pid));
+        let orphan_folders: Vec<_> = active
+            .iter()
+            .zip(&self.active_folders)
+            .filter(|(active, folder)| !active.has_queue && !folder.is_empty())
+            .map(|(_, folder)| folder)
+            .collect();
         self.snapshot.outside = processes
             .iter()
             .filter(|process| is_build(&process.command) && !members.contains(&process.pid))
             .filter_map(|process| {
                 let Places { folder, session } = self.lookup.places(process.pid, &process.command);
-                let is_of_orphan = |orphan: &PathBuf| Path::new(&folder).starts_with(orphan);
-                if orphan_folder.as_ref().is_some_and(is_of_orphan) {
+                let is_of_orphan = |orphan: &&String| Path::new(&folder).starts_with(orphan);
+                if orphan_folders.iter().any(is_of_orphan) {
                     return None;
                 }
                 Some(Outside {
@@ -421,8 +437,7 @@ impl Dashboard {
 
 impl Snapshot {
     pub fn schedule(&self, now: f64) -> Schedule {
-        let active = self.active.as_ref().map(|active| &active.job);
-        estimate::schedule(active, &self.waiting, now)
+        estimate::schedule(&self.active, &self.waiting, now)
     }
 
     /// The jobs that ran at any time between `from` and `now`. A lost job is not in the list,
@@ -468,6 +483,7 @@ fn view(job: &LoggedJob, lookup: &mut Lookup, title_age: Duration) -> JobView {
         pid: job.pid,
         name: job.name.clone(),
         low: job.low,
+        exclusive: job.exclusive,
         job_type: JobType::of(&job.name, &command),
         folder: lookup.short(&job.folder),
         command: lookup.short(&command),
@@ -636,7 +652,7 @@ mod tests {
         let _files = test.active(GONE, start, "FER-1 build");
 
         let snapshot = test.update();
-        let job = &snapshot.active.as_ref().unwrap().job;
+        let job = &snapshot.active[0].job;
         assert_eq!(job.id, "now");
         assert_eq!(job.folder, "~/work");
         assert_eq!(job.command, "sh ~/work/run.sh");
@@ -648,6 +664,46 @@ mod tests {
         assert!((free - 20.0).abs() < 0.1, "{free}");
         let expected = ["FER-1 build"; 4];
         assert_eq!(names(&*snapshot.finished), expected, "the lost job is over");
+    }
+
+    #[test]
+    fn a_short_job_beside_another_one_has_its_own_facts() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let start = now() - 30.0;
+        for (id, pid, start) in [("long", GONE, start), ("short", GONE - 1, start + 20.0)] {
+            test.queued(id, id, pid, start);
+            test.log(json!({"event": "started", "id": id, "t": start}));
+        }
+        let [long, _lock] = test.active(GONE, start, "long");
+        let text = format!("{}\t{:.6}\tshort", GONE - 1, start + 20.0);
+        let _short = [
+            test.locked("beside-active", &text),
+            test.locked("beside-lock", ""),
+        ];
+        let facts = |active: &Active| (active.job.id.clone(), active.is_beside, active.has_queue);
+        let active: Vec<_> = test.update().active.iter().map(facts).collect();
+        let short = ("short".into(), true, true);
+        assert_eq!(active, [("long".into(), false, true), short.clone()]);
+
+        test.dashboard.measure();
+        let usage = |active: &Active| active.usage.is_some();
+        assert!(test.dashboard.snapshot().active.iter().all(usage));
+
+        // A build of each job is a part of the queue.
+        let processes = [
+            process(GONE, 1, "hilera long"),
+            process(8, GONE, "xcodebuild"),
+            process(GONE - 1, 1, "hilera short"),
+            process(9, GONE - 1, "xcodebuild"),
+        ];
+        test.dashboard.use_processes(&processes);
+        assert_eq!(test.dashboard.snapshot().outside, []);
+
+        fs::remove_file(test.dir.path().join("active")).unwrap();
+        long.unlock().unwrap();
+        let active: Vec<_> = test.update().active.iter().map(facts).collect();
+        assert_eq!(active, [short]);
     }
 
     #[test]
@@ -774,7 +830,7 @@ mod tests {
         test.update();
         test.dashboard.use_processes(&table);
         let snapshot = test.dashboard.snapshot();
-        let active = snapshot.active.as_ref().unwrap();
+        let active = &snapshot.active[0];
         assert_eq!((active.has_queue, active.usage), (false, None));
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
         assert_eq!(
@@ -859,7 +915,7 @@ mod tests {
         let _ticket = test.ticket(0, 5.0, 11, "new");
         let snapshot = test.update();
         assert_eq!(names(&snapshot.waiting), ["new"]);
-        assert!(!snapshot.active.as_ref().unwrap().has_queue);
+        assert!(!snapshot.active[0].has_queue);
     }
 
     #[test]
@@ -895,7 +951,7 @@ mod tests {
         test.dashboard.measure();
         let snapshot = test.dashboard.snapshot();
         assert_eq!(snapshot.computer.len(), 1);
-        let steps = &snapshot.active.as_ref().unwrap().steps;
+        let steps = &snapshot.active[0].steps;
         let steps: Vec<_> = steps.iter().map(|step| step.name.as_str()).collect();
         assert_eq!(steps, ["lint", "build"]);
         assert_eq!(super::steps(&logs.join("../.."), now() + 60.0), []);
@@ -915,7 +971,7 @@ mod tests {
         test.dashboard.measure();
         child.kill().unwrap();
         child.wait().unwrap();
-        let usage = test.dashboard.snapshot().active.as_ref().unwrap().usage;
+        let usage = test.dashboard.snapshot().active[0].usage;
         let usage = usage.unwrap();
         // The limits are wide, because the computer can be very busy.
         assert!((0.5..300.0).contains(&usage.cpu), "{usage:?}");
@@ -961,7 +1017,7 @@ mod tests {
         test.queued("now", "a job", 7, now());
         let _files = test.active(7, now(), "a job");
         let snapshot = test.update();
-        let active = &snapshot.active.as_ref().unwrap().job;
+        let active = &snapshot.active[0].job;
         assert_eq!(active.branch.as_deref(), Some("main"));
         assert_eq!(snapshot.finished[0].branch, None);
     }

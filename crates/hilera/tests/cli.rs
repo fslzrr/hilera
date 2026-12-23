@@ -34,6 +34,8 @@ impl Queue {
             .env_remove("HILERA_LOG")
             // The tests themselves can run as a job of the real queue.
             .env_remove("HILERA_HELD")
+            // The other tests use the computer too, so a measurement has no fixed result.
+            .env("HILERA_BESIDE", "always")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
@@ -71,6 +73,31 @@ impl Queue {
         child
     }
 
+    /// Starts a job that writes the file `<name>-runs` and then runs until the file `<name>-go`
+    /// exists. The name has no spaces.
+    fn start_named(&self, options: &[&str], name: &str) -> Child {
+        let script = "touch $0-runs; until [ -e $0-go ]; do sleep 0.05; done; touch $0-done";
+        self.start(&[options, &[name, "sh", "-c", script, name]].concat())
+    }
+
+    fn runs(&self, name: &str) -> bool {
+        self.path(&format!("{name}-runs")).exists()
+    }
+
+    /// Ends a job of `start_named`.
+    fn finish(&self, name: &str, job: Child) {
+        fs::write(self.path(&format!("{name}-go")), "").unwrap();
+        assert_eq!(code(job), Some(0), "{name}");
+    }
+
+    /// Writes a file and locks it, as an old version of the tool or a killed job does.
+    fn locked(&self, name: &str, text: &str) -> File {
+        fs::write(self.path(name), text).unwrap();
+        let file = File::open(self.path(name)).unwrap();
+        file.lock().unwrap();
+        file
+    }
+
     fn until_file(&self, name: &str) {
         until(name, || self.path(name).exists());
     }
@@ -101,6 +128,16 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(began.elapsed() < Duration::from_secs(20), "timeout: {what}");
         sleep(Duration::from_millis(20));
     }
+}
+
+fn now() -> f64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_secs_f64()
+}
+
+/// A waiting job looks every 0.5 seconds if it can start. After this time, it had its chance.
+fn some_polls() {
+    sleep(Duration::from_millis(1500));
 }
 
 fn is_gone(pid: Pid) -> bool {
@@ -216,6 +253,7 @@ fn exit_codes_and_messages() {
         &[][..],
         &["a job"],
         &["--low", "a job"],
+        &["--short", "--exclusive", "a job"],
         &["cancel"],
         &["cancel", "a", "job"],
     ] {
@@ -804,4 +842,450 @@ fn without_a_display_the_app_gives_an_error() {
         let text = "hilera: cannot open a window: there is no display\n";
         assert_eq!(stderr(&out), text, "{args:?}");
     }
+}
+
+#[test]
+fn a_short_job_runs_beside_the_active_job() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let next = queue.start_waiting(&["next", "true"], "next");
+    // The job that came first and is not short does not stop it.
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    let status = "active: long (0 min)\nactive: short (0 min)\nwaiting 1: next\n";
+    assert_eq!(queue.status(), status);
+
+    // There is only one place for short jobs.
+    let second = queue.start_waiting(&["--low", "--short", "second", "true"], "second");
+    some_polls();
+    assert_eq!(queue.status(), format!("{status}waiting 2: second\n"));
+
+    let out = queue.run(&["cancel", "short"]);
+    let text = "hilera: cancels \"short\" (active)\nhilera: \"short\" is canceled\n";
+    assert_eq!(stderr(&out), text);
+    assert_eq!(code(short), Some(143));
+    let out = second.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stderr(&out).contains("Active: long (0 min) and short (0 min). "));
+    assert!(stderr(&out).contains(" s, beside the active job\n"));
+    until("the short jobs are gone", || {
+        queue.status() == "active: long (0 min)\nwaiting 1: next\n"
+    });
+    queue.finish("long", long);
+    assert_eq!(code(next), Some(0));
+
+    let events = queue.events();
+    let count = |field: &str| events.iter().filter(|event| event[field] == 1).count();
+    assert_eq!((count("short"), count("beside")), (2, 2));
+    let left = fs::read_dir(queue.0.path()).unwrap();
+    let left = left.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let is_of_job = |name: &String| name.starts_with("short-0") || name.ends_with("active");
+    assert_eq!(left.filter(is_of_job).count(), 0);
+}
+
+#[test]
+fn a_job_is_short_after_two_short_runs() {
+    let queue = Queue::new();
+    let lint = ["lint", "sh", "-c", "echo lint"];
+    assert_eq!(queue.run(&lint).status.code(), Some(0));
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let waits = queue.start_waiting(&lint, "lint");
+    some_polls();
+    assert!(
+        queue.status().contains("waiting 1: lint"),
+        "one run is not enough"
+    );
+    queue.finish("long", long);
+    assert_eq!(code(waits), Some(0));
+
+    let other = queue.start_named(&[], "other");
+    queue.until_file("other-runs");
+    assert_eq!(queue.run(&lint).status.code(), Some(0), "it does not wait");
+
+    // An exclusive job waits also if it is short, and so does a job without this feature.
+    let alone = queue.start_waiting(&[&["--exclusive"], &lint[..]].concat(), "lint");
+    let never = queue.command(&lint).env("HILERA_BESIDE", "never").spawn();
+    until("both wait", || queue.status().contains("waiting 2: lint"));
+    some_polls();
+    assert!(queue.status().contains("waiting 2: lint"));
+    queue.finish("other", other);
+    assert_eq!(code(alone), Some(0));
+    assert_eq!(code(never.unwrap()), Some(0));
+}
+
+#[test]
+fn a_job_that_was_long_is_not_short() {
+    let queue = Queue::new();
+    let id = "0-1.000000-1";
+    let folder = queue.0.path().canonicalize().unwrap();
+    let time = now() - 1000.0;
+    let events = [
+        serde_json::json!({"event": "queued", "id": id, "t": time, "name": "a job", "cwd": folder,
+                           "command": ["true"]}),
+        serde_json::json!({"event": "started", "id": id, "t": time}),
+        serde_json::json!({"event": "ended", "id": id, "t": time + 125.0, "code": 0}),
+    ];
+    let log = events.map(|event| format!("{event}\n")).concat();
+    fs::write(queue.path("events.jsonl"), log).unwrap();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let job = queue.start_waiting(&["--short", "a job", "true"], "a job");
+    some_polls();
+    assert!(queue.status().contains("waiting 1: a job"));
+    queue.finish("long", long);
+    let out = job.wait_with_output().unwrap();
+    let text = "ignores --short, because the last run of this job took 125 s\n";
+    assert!(stderr(&out).contains(text), "{}", stderr(&out));
+}
+
+#[test]
+fn an_exclusive_job_runs_alone() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    let alone = queue.start_named(&["--exclusive", "--short"], "alone");
+    until("it waits", || queue.status().contains("waiting 1: alone"));
+    queue.finish("long", long);
+    some_polls();
+    // The first place is free, but the short job still runs.
+    assert_eq!(queue.status(), "active: short (0 min)\nwaiting 1: alone\n");
+    let late = queue.start_named(&["--short"], "late");
+    some_polls();
+    assert!(
+        !queue.runs("late"),
+        "no job starts before the exclusive one"
+    );
+    queue.finish("short", short);
+    queue.until_file("alone-runs");
+    some_polls();
+    assert!(!queue.runs("late"));
+    assert_eq!(queue.status(), "active: alone (0 min)\nwaiting 1: late\n");
+    // A process of an older version uses only this lock.
+    let lock = File::open(queue.path("lock")).unwrap();
+    assert!(lock.try_lock().is_err());
+    queue.finish("alone", alone);
+    queue.until_file("late-runs");
+    queue.finish("late", late);
+}
+
+#[test]
+fn a_waiting_exclusive_job_can_be_canceled() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    let alone = queue.start_waiting(&["--exclusive", "alone", "true"], "alone");
+    queue.finish("long", long);
+    some_polls();
+    // It holds the lock of the first place now.
+    assert_eq!(queue.run(&["cancel", "alone"]).status.code(), Some(0));
+    assert_eq!(code(alone), Some(143));
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    queue.finish("short", short);
+}
+
+#[test]
+fn a_short_job_does_not_hold_up_the_next_job() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let next = queue.start_named(&[], "next");
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    queue.finish("long", long);
+    queue.until_file("next-runs");
+    let status = "active: next (0 min)\nactive: short (0 min)\n";
+    assert_eq!(queue.status(), status);
+    queue.finish("next", next);
+    queue.finish("short", short);
+}
+
+#[test]
+fn a_short_job_that_runs_too_long_gets_no_new_job_beside_it() {
+    let queue = Queue::new();
+    let text = |since: f64| format!("{}\t{since:.6}\tslow", std::process::id());
+    let lock = queue.locked("beside-lock", "");
+    let active = queue.locked("beside-active", &text(now() - 125.0));
+    let next = queue.start_waiting(&["next", "true"], "next");
+    some_polls();
+    assert_eq!(queue.status(), "active: slow (2 min)\nwaiting 1: next\n");
+    lock.unlock().unwrap();
+    assert_eq!(code(next), Some(0));
+
+    lock.lock().unwrap();
+    active.unlock().unwrap();
+    let mut active = queue.locked("beside-active", &text(now() - 60.0));
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+
+    // The wait has a limit.
+    active.unlock().unwrap();
+    active = queue.locked("beside-active", &text(now() - 1201.0));
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    drop(active);
+}
+
+#[test]
+fn a_job_that_waits_with_the_lock_keeps_the_order_and_shows_no_old_job() {
+    let queue = Queue::new();
+    // The file of a killed job whose command is over.
+    fs::write(queue.path("active"), "1\t1000000000.0\tkilled").unwrap();
+    let lock = queue.locked("beside-lock", "");
+    let text = format!("{}\t{:.6}\tslow", std::process::id(), now() - 125.0);
+    let _active = queue.locked("beside-active", &text);
+    let script = "echo $0 >> order";
+    let low = queue.start_waiting(&["--low", "low", "sh", "-c", script, "low"], "low");
+    some_polls();
+    assert_eq!(queue.status(), "active: slow (2 min)\nwaiting 1: low\n");
+    // The low job has the lock now, but it must give it to the normal job.
+    let normal = queue.start_waiting(&["normal", "sh", "-c", script, "normal"], "normal");
+    some_polls();
+    lock.unlock().unwrap();
+    assert_eq!(code(normal), Some(0));
+    assert_eq!(code(low), Some(0));
+    let order = fs::read_to_string(queue.path("order")).unwrap();
+    assert_eq!(order, "normal\nlow\n");
+}
+
+#[test]
+fn without_the_second_lock_only_an_exclusive_job_fails() {
+    let queue = Queue::new();
+    // Nobody can write to a folder as a file. This also works for root.
+    fs::create_dir(queue.path("beside-lock")).unwrap();
+    assert_eq!(queue.run(&["a job", "true"]).status.code(), Some(0));
+    for (option, exit) in [("--short", 0), ("--exclusive", 1)] {
+        let out = queue.run(&[option, "a job", "true"]);
+        assert_eq!(out.status.code(), Some(exit));
+        let text = stderr(&out);
+        assert!(
+            text.contains("cannot write to ") && text.contains("beside-lock: "),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn short_jobs_start_in_the_order_of_the_queue() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let first = queue.start_named(&["--short"], "first");
+    queue.until_file("first-runs");
+    let script = "echo $0 >> order";
+    let mut jobs = Vec::new();
+    for (options, name) in [
+        (&["--short", "--low"][..], "low"),
+        (&["--short"], "one"),
+        (&["--short"], "two"),
+        (&["--short"], "three"),
+    ] {
+        let args = [options, &[name, "sh", "-c", script, name]].concat();
+        jobs.push(queue.start_waiting(&args, name));
+    }
+    queue.finish("first", first);
+    for job in jobs {
+        assert_eq!(code(job), Some(0));
+    }
+    let order = fs::read_to_string(queue.path("order")).unwrap();
+    assert_eq!(order, "one\ntwo\nthree\nlow\n");
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(code(blocker), Some(0));
+}
+
+#[test]
+fn many_jobs_at_the_same_time_keep_the_rules() {
+    let queue = Queue::new();
+    fs::create_dir(queue.path("run")).unwrap();
+    // $0 is the kind of the job. A job fails if it sees a job that must not run beside it.
+    let script = r#"
+        mkdir run/$0-$$ || exit 9
+        look() {
+            count=$(ls run | wc -l)
+            [ $count -le 2 ] || exit 8
+            [ $0 != alone ] || [ $count -eq 1 ] || exit 7
+            [ $0 != normal ] || [ $(ls run | grep -c normal) -eq 1 ] || exit 6
+            [ $0 = alone ] || ! ls run | grep -q alone || exit 5
+        }
+        look; sleep 0.1; look; sleep 0.1; look
+        rmdir run/$0-$$"#;
+    let kinds = [
+        ("normal", ""),
+        ("short", "--short"),
+        ("alone", "--exclusive"),
+        ("short", "--short"),
+    ];
+    let jobs: Vec<_> = (0..24)
+        .map(|n| {
+            let (kind, option) = kinds[n % kinds.len()];
+            let args = [option, kind, "sh", "-c", script, kind];
+            queue.start(&args[usize::from(option.is_empty())..])
+        })
+        .collect();
+    for job in jobs {
+        let out = job.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    assert_eq!(queue.status(), "active: nothing\n");
+    let events = queue.events();
+    let beside = events.iter().filter(|event| event["beside"] == 1).count();
+    assert!(beside > 0, "some jobs ran beside another one");
+}
+
+#[test]
+fn after_a_killed_short_job_its_command_keeps_the_second_place() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let mut killed = queue.start_named(&["--short"], "killed");
+    queue.until_file("killed-runs");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let short = queue.start_named(&["--short"], "short");
+    some_polls();
+    let status = "active: long (0 min)\nactive: killed (0 min)\nwaiting 1: short\n";
+    assert_eq!(queue.status(), status);
+    let alone = queue.start_waiting(
+        &["--exclusive", "alone", "test", "-e", "killed-done"],
+        "alone",
+    );
+    queue.finish("long", long);
+    // The first place is free, so the short job gets it.
+    queue.until_file("short-runs");
+    queue.finish("short", short);
+    some_polls();
+    assert_eq!(queue.status(), "active: killed (0 min)\nwaiting 1: alone\n");
+    fs::write(queue.path("killed-go"), "").unwrap();
+    assert_eq!(code(alone), Some(0), "the old command ended first");
+    assert_eq!(queue.status(), "active: nothing\n");
+}
+
+#[test]
+fn after_a_killed_long_job_its_command_keeps_the_first_place() {
+    let queue = Queue::new();
+    let mut killed = queue.start_named(&[], "killed");
+    queue.until_file("killed-runs");
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    // The short job must not keep the lock of the first place.
+    let next = queue.start_waiting(&["next", "test", "-e", "killed-done"], "next");
+    some_polls();
+    assert!(queue.status().contains("waiting 1: next"));
+    fs::write(queue.path("killed-go"), "").unwrap();
+    assert_eq!(code(next), Some(0), "the old command ended first");
+    queue.finish("short", short);
+}
+
+#[test]
+fn after_a_killed_exclusive_job_its_command_still_runs_alone() {
+    let queue = Queue::new();
+    let mut killed = queue.start_named(&["--exclusive"], "killed");
+    queue.until_file("killed-runs");
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let short = queue.start_named(&["--short"], "short");
+    let next = queue.start_named(&[], "next");
+    some_polls();
+    assert!(!queue.runs("short") && !queue.runs("next"));
+    assert!(
+        queue
+            .status()
+            .starts_with("active: killed (0 min)\nwaiting 1: ")
+    );
+    fs::write(queue.path("killed-go"), "").unwrap();
+    queue.finish("short", short);
+    queue.finish("next", next);
+}
+
+#[test]
+fn a_killed_waiting_exclusive_job_does_not_block_the_queue() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    let mut alone = queue.start_waiting(&["--exclusive", "alone", "true"], "alone");
+    queue.finish("long", long);
+    some_polls();
+    alone.kill().unwrap();
+    alone.wait().unwrap();
+    assert_eq!(queue.run(&["next", "true"]).status.code(), Some(0));
+    queue.finish("short", short);
+}
+
+#[test]
+fn jobs_of_an_older_version_follow_the_same_rules() {
+    // An older version knows only the tickets, "lock" and "active". This test takes its place.
+    let queue = Queue::new();
+    let pid = std::process::id();
+    let lock = queue.locked("lock", "");
+    let active = queue.locked("active", &format!("{pid}\t{:.6}\told", now()));
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    let next = queue.start_named(&[], "next");
+    some_polls();
+    assert!(!queue.runs("next"));
+    let status = "active: old (0 min)\nactive: short (0 min)\nwaiting 1: next\n";
+    assert_eq!(queue.status(), status);
+    // It does not see the mark of a short job as a ticket.
+    let files = fs::read_dir(queue.0.path()).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let tickets = names.filter(|name| name.starts_with("0-") || name.starts_with("1-"));
+    assert_eq!(tickets.count(), 1);
+
+    // The old job ends, and the next old job is before the new ones.
+    fs::remove_file(queue.path("active")).unwrap();
+    let ticket = format!("0-1000000000.000000-{pid}");
+    let ticket_file = queue.locked(&ticket, "old 2\n");
+    lock.unlock().unwrap();
+    active.unlock().unwrap();
+    some_polls();
+    assert!(!queue.runs("next"));
+    // A status can test the lock at this moment.
+    until("the old job gets the lock", || lock.try_lock().is_ok());
+    fs::remove_file(queue.path(&ticket)).unwrap();
+    ticket_file.unlock().unwrap();
+    some_polls();
+    assert!(!queue.runs("next"));
+    lock.unlock().unwrap();
+    queue.until_file("next-runs");
+    queue.finish("next", next);
+    queue.finish("short", short);
+}
+
+#[test]
+fn a_nested_exclusive_job_tells_that_it_is_not_alone() {
+    let queue = Queue::new();
+    let inner = env!("CARGO_BIN_EXE_hilera");
+    let text = "hilera: \"inner\" is not exclusive, because it runs in a job without --exclusive\n";
+    for (option, is_told) in [("--low", true), ("--exclusive", false)] {
+        let out = queue.run(&[option, "outer", inner, "--exclusive", "inner", "true"]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(stderr(&out).contains(text), is_told, "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_short_job_waits_while_the_active_job_is_new() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let start = |value: &str| {
+        let mut command = queue.command(&["--short", "a job", "true"]);
+        command.env("HILERA_BESIDE", value).spawn().unwrap()
+    };
+    // The active job is new, so nobody knows yet how much it uses.
+    let job = start("auto");
+    until("it waits", || queue.status().contains("waiting 1: a job"));
+    some_polls();
+    assert!(queue.status().contains("waiting 1: a job"));
+    queue.finish("long", long);
+    assert_eq!(code(job), Some(0));
+    let out = start("yes").wait_with_output().unwrap();
+    assert!(stderr(&out).contains("ignores HILERA_BESIDE=yes"));
+    assert_eq!(out.status.code(), Some(0));
 }

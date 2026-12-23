@@ -22,6 +22,7 @@ pub(super) fn job(id: usize, name: &str) -> JobView {
         pid: Some(100),
         name: name.into(),
         low: false,
+        exclusive: false,
         job_type: JobType::of(name, ""),
         folder: "~/Development/sample".into(),
         command: "bash tools/check-before-push.sh --all --with-a-long-option=value".into(),
@@ -71,6 +72,9 @@ fn sample() -> Snapshot {
     let mut active = job(0, "FER-255 check before push (about 8 min)");
     active.started = Some(now - 200.0);
     active.expected = Some(480.0);
+    let mut short = job(5, "FER-12 lint tests");
+    short.started = Some(now - 21.0);
+    short.expected = Some(35.0);
     let mut waiting = vec![
         job(
             1,
@@ -82,6 +86,7 @@ fn sample() -> Snapshot {
     ];
     waiting[2].expected = None;
     waiting[3].low = true;
+    waiting[1].exclusive = true;
     let finished = (0..300).map(|n| {
         let code = match n % 9 {
             3 => 1,
@@ -101,23 +106,43 @@ fn sample() -> Snapshot {
             },
         },
     };
+    // Some short jobs ran beside another job.
+    let mut finished: Vec<_> = finished.collect();
+    for n in [2.0, 7.0, 20.0] {
+        finished.push(self::finished(
+            400 + n as usize,
+            now - 420.0 - 400.0 * n + 60.0,
+            45.0,
+            0,
+        ));
+    }
     Snapshot {
-        active: Some(Active {
-            job: active,
-            has_queue: true,
-            usage: Some(Usage {
-                cpu: 431.0,
-                memory: 2_300_000_000,
-            }),
-            steps: [("lint", 190.0), ("build", 150.0), ("unit-tests", 40.0)]
-                .map(|(name, ago)| Step {
-                    name: name.into(),
-                    since: now - ago,
-                })
-                .into(),
-        }),
+        active: vec![
+            Active {
+                job: active,
+                is_beside: false,
+                has_queue: true,
+                usage: Some(Usage {
+                    cpu: 431.0,
+                    memory: 2_300_000_000,
+                }),
+                steps: [("lint", 190.0), ("build", 150.0), ("unit-tests", 40.0)]
+                    .map(|(name, ago)| Step {
+                        name: name.into(),
+                        since: now - ago,
+                    })
+                    .into(),
+            },
+            Active {
+                job: short,
+                is_beside: true,
+                has_queue: true,
+                usage: None,
+                steps: Vec::new(),
+            },
+        ],
         waiting,
-        finished: Arc::new(finished.collect()),
+        finished: Arc::new(finished),
         outside: vec![Outside {
             pid: 4242,
             folder: "~/Development/other".into(),
@@ -180,13 +205,13 @@ fn the_window_draws_all_facts_and_the_details() {
     let states = |cx: &mut HeadlessAppContext| {
         cx.update(|cx| {
             let cancels = Cancels::global(cx).read(cx);
-            let active = cancels.state(&sample.active.as_ref().unwrap().job).cloned();
+            let active = cancels.state(&sample.active[0].job).cloned();
             (active, cancels.state(&sample.waiting[2]).cloned())
         })
     };
     cx.update(|cx| {
         Cancels::global(cx).update(cx, |cancels, cx| {
-            cancels.request(&sample.active.as_ref().unwrap().job, cx);
+            cancels.request(&sample.active[0].job, cx);
             cancels.request(&sample.waiting[2], cx);
         })
     });
@@ -243,7 +268,7 @@ fn keys_work_in_a_new_window() {
 #[test]
 fn the_keyboard_can_cancel_the_active_job() {
     let (mut cx, window) = open(sample());
-    let job = sample().active.unwrap().job;
+    let job = sample().active.remove(0).job;
     let window = gpui::AnyWindowHandle::from(window);
     let press = |cx: &mut HeadlessAppContext, key: &'static str| {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -290,7 +315,7 @@ fn the_keyboard_can_cancel_the_active_job() {
 fn a_click_never_cancels_a_job_that_moved_under_the_mouse() {
     let mut cx = TestAppContext::single();
     let mut snapshot = sample();
-    snapshot.active = None;
+    snapshot.active.clear();
     snapshot.waiting = vec![job(2, "two"), job(3, "three")];
     let (two, three) = (job(2, "two"), job(3, "three"));
     cx.update(|cx| {
