@@ -146,17 +146,33 @@ pub struct Group {
     lost: Option<Errno>,
     /// The command ended.
     ended: bool,
+    /// `kill` was called.
+    killed: bool,
     /// The user knows that the search for child processes failed.
     told: bool,
-    /// Sends a signal to a process group, or only tests the group with `None`. Tests replace it to
-    /// get the errors of the system.
-    system: SignalGroup,
+    system: System,
 }
 
 /// The answer of the system to a signal.
 pub(crate) type Answer = Result<(), Errno>;
 
-type SignalGroup = fn(Pid, Option<Signal>) -> Answer;
+/// The parts of the system that a group uses. Tests replace them, for example to get errors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct System {
+    /// Sends a signal to a process group, or only tests the group with `None`.
+    pub signal_group: fn(Pid, Option<Signal>) -> Answer,
+    /// Tests if signals can reach one process.
+    pub test_process: fn(Pid) -> Answer,
+    pub process_table: fn() -> io::Result<String>,
+}
+
+impl System {
+    pub const REAL: Self = Self {
+        signal_group,
+        test_process: test_kill_process,
+        process_table,
+    };
+}
 
 pub(crate) fn signal_group(group: Pid, signal: Option<Signal>) -> Answer {
     match signal {
@@ -172,7 +188,7 @@ impl Group {
         if !self.is_alive() {
             return;
         }
-        let table = match process_table() {
+        let table = match (self.system.process_table)() {
             Ok(table) => table,
             Err(error) => {
                 // The stop still reaches the groups that are known.
@@ -201,15 +217,25 @@ impl Group {
     }
 
     /// Asks each process of the job to stop.
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        // "ps" can be slow, so groups can be gone since the last test. Their numbers can belong to
+        // other processes soon.
+        self.is_alive();
         self.send(Signal::TERM);
         // A suspended process handles the stop only after it continues.
         self.send(Signal::CONT);
     }
 
-    /// Ends each process of the job. A process cannot refuse this.
-    pub fn kill(&self) {
-        self.send(Signal::KILL);
+    /// Ends each process of the job. A process cannot refuse this, but the system can. The result
+    /// is false if the system refused it for the command.
+    pub fn kill(&mut self) -> bool {
+        // As in `stop`.
+        self.is_alive();
+        self.killed = true;
+        // This test comes first, because the command can change its user at any moment. If it
+        // accepts signals only after the test, the only effect is one more attempt.
+        let refused = self.command_refused();
+        self.send(Signal::KILL) && !refused
     }
 
     /// Tells if a process of the job still runs. This forgets the groups that are gone, because the
@@ -222,7 +248,7 @@ impl Group {
     /// The system does not give the number of the group to another group before the command is
     /// reaped. `command_ended` comes soon after that, or a few seconds later if "ps" is slow.
     pub fn is_alive(&mut self) -> bool {
-        let (command, ended, system) = (self.command, self.ended, self.system);
+        let (command, ended, system) = (self.command, self.ended, self.system.signal_group);
         let mut lost = self.lost;
         self.ids.retain(|group| {
             let result = system(*group, None);
@@ -241,10 +267,28 @@ impl Group {
 
     /// The error of the system if no stop can reach the command now: the system refuses the
     /// signals for its group, or its group is gone and no process of the job runs.
+    ///
+    /// After `kill`, it is also an error if the system refuses the signals only for the process of
+    /// the command. Before that, the other processes of the group can still handle the stop, and
+    /// the command can end after them. For example, "sudo -u" waits for a script of this user
+    /// that can be in the same group.
     pub fn cannot_stop(&mut self) -> Option<io::Error> {
         let alive = self.is_alive();
+        if self.killed && self.command_refused() {
+            return Some(Errno::PERM.into());
+        }
         let kept = self.ids.contains(&self.command);
         self.lost.filter(|_| kept || !alive).map(io::Error::from)
+    }
+
+    /// Tells if the system refuses signals for the process of the command. The answer for its group
+    /// is not enough: the system accepts a signal for a group if it can reach one process of it. On
+    /// Linux, a process that ended is enough for that, until its parent reaps it.
+    ///
+    /// This only tests the process. A signal to its number could reach another process if the
+    /// command was reaped a moment ago.
+    fn command_refused(&self) -> bool {
+        !self.ended && (self.system.test_process)(self.command) == Err(Errno::PERM)
     }
 
     /// Tells that the command ended. From now on, `is_alive` forgets its group after any error, so
@@ -253,16 +297,21 @@ impl Group {
         self.ended = true;
     }
 
-    /// Replaces the system calls for process groups.
     #[cfg(test)]
-    pub(crate) fn with_system(&mut self, system: SignalGroup) {
+    pub(crate) fn with_system(&mut self, system: System) {
         self.system = system;
     }
 
-    fn send(&self, signal: Signal) {
+    /// Returns false if the system refused the signal for the group of the command.
+    fn send(&self, signal: Signal) -> bool {
+        let mut accepted = true;
         for group in &self.ids {
-            let _ = (self.system)(*group, Some(signal));
+            let result = (self.system.signal_group)(*group, Some(signal));
+            if *group == self.command && result == Err(Errno::PERM) {
+                accepted = false;
+            }
         }
+        accepted
     }
 }
 
@@ -456,8 +505,9 @@ pub fn start(command: &mut Command, lock: &File) -> io::Result<(Child, Group)> {
         command,
         lost: None,
         ended: false,
+        killed: false,
         told: false,
-        system: signal_group,
+        system: System::REAL,
     };
     Ok((child, group))
 }
@@ -641,7 +691,10 @@ mod tests {
         let _guard = crate::test_guard::starts_processes();
         let lock = File::open("/dev/null").unwrap();
         let (mut child, mut group) = start(Command::new("sleep").arg("30"), &lock).unwrap();
-        group.with_system(another_user);
+        group.with_system(System {
+            signal_group: another_user,
+            ..System::REAL
+        });
         for _ in 0..3 {
             assert!(group.is_alive());
             assert_eq!(
@@ -656,6 +709,42 @@ mod tests {
             !group.is_alive(),
             "it does not wait for processes of another user"
         );
+    }
+
+    #[test]
+    fn a_refused_command_counts_only_after_the_end_by_force() {
+        let _guard = crate::test_guard::starts_processes();
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = start(Command::new("sleep").arg("30"), &lock).unwrap();
+        // As for "sudo -u" with a script of this user.
+        group.with_system(System {
+            signal_group: |_, _| Ok(()),
+            test_process: |_| Err(Errno::PERM),
+            ..System::REAL
+        });
+        group.stop();
+        assert!(group.cannot_stop().is_none(), "the script can handle it");
+        assert!(!group.kill());
+        assert!(group.cannot_stop().is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_stop_does_not_go_to_a_group_that_is_gone() {
+        let _guard = crate::test_guard::starts_processes();
+        let lock = File::open("/dev/null").unwrap();
+        let (mut child, mut group) = start(&mut Command::new("true"), &lock).unwrap();
+        child.wait().unwrap();
+        group.with_system(System {
+            signal_group: |_, signal| {
+                assert_eq!(signal, None, "the number can belong to another group");
+                Err(Errno::SRCH)
+            },
+            ..System::REAL
+        });
+        group.stop();
+        group.kill();
     }
 
     #[test]
