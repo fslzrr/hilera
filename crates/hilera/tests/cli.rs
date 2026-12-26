@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
-    thread::sleep,
+    thread::{available_parallelism, sleep},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +34,8 @@ impl Queue {
             .env_remove("HILERA_LOG")
             // The tests themselves can run as a job of the real queue.
             .env_remove("HILERA_HELD")
+            .env_remove("HILERA_CORES")
+            .env_remove("CARGO_BUILD_JOBS")
             // The other tests use the computer too, so a measurement has no fixed result.
             .env("HILERA_BESIDE", "always")
             .stdout(Stdio::piped())
@@ -551,8 +553,9 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
 fn the_end_of_a_job_has_the_time_of_all_its_processes() {
     let queue = Queue::new();
     // Each process ends before or between two measurements. The first one has another parent
-    // process, which waits for it.
-    let work = "perl -e 'while ((times)[0] < 0.3) {}'";
+    // process, which waits for it. The loop counts its own time and the time of the system for it,
+    // as the queue does. On a busy computer, the second part can be large.
+    let work = "perl -e 'while ((times)[0] + (times)[1] < 0.3) {}'";
     let script = format!("({work}; :); {work} & {work}; wait");
     let out = queue.run(&["a job", "sh", "-c", &script]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -1288,4 +1291,129 @@ fn a_short_job_waits_while_the_active_job_is_new() {
     let out = start("yes").wait_with_output().unwrap();
     assert!(stderr(&out).contains("ignores HILERA_BESIDE=yes"));
     assert_eq!(out.status.code(), Some(0));
+}
+
+/// Prints the numbers of cores that a job gets.
+const PRINT_CORES: &str = "echo $HILERA_CORES ${CARGO_BUILD_JOBS-none}";
+
+fn all_cores() -> usize {
+    available_parallelism().unwrap().get()
+}
+
+/// What `PRINT_CORES` prints for a short job beside another one. With 1 core, it gets all cores.
+fn quarter() -> String {
+    let (all, part) = (all_cores(), all_cores().div_ceil(4));
+    if part < all {
+        format!("{part} {part}\n")
+    } else {
+        format!("{all} none\n")
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_job_knows_how_many_cores_it_can_use() {
+    let queue = Queue::new();
+    let print = ["print", "sh", "-c", PRINT_CORES];
+    let all = all_cores();
+    for options in [&[][..], &["--short"], &["--exclusive"]] {
+        let out = queue.run(&[options, &print].concat());
+        assert_eq!(stdout(&out), format!("{all} none\n"), "{options:?}");
+    }
+
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let out = queue.run(&[&["--short"], &print[..]].concat());
+    assert_eq!(stdout(&out), quarter());
+
+    // The next job in the main place gets all cores, also while the short job still runs.
+    let short = queue.start_named(&["--short"], "short");
+    queue.until_file("short-runs");
+    queue.finish("long", long);
+    let out = queue.run(&print);
+    assert_eq!(stdout(&out), format!("{all} none\n"));
+    assert!(queue.status().contains("active: short"));
+    queue.finish("short", short);
+}
+
+#[test]
+fn the_cores_that_the_caller_set_stay() {
+    let queue = Queue::new();
+    let run = |name: &str, value: &str| {
+        let mut command = queue.command(&["print", "sh", "-c", PRINT_CORES]);
+        command.env(name, value).output().unwrap()
+    };
+    let all = all_cores();
+    let out = run("CARGO_BUILD_JOBS", "77");
+    assert_eq!(stdout(&out), format!("{all} 77\n"));
+    assert_eq!(stdout(&run("HILERA_CORES", "077")), "77 77\n");
+    assert_eq!(stdout(&run("HILERA_CORES", "")), format!("{all} none\n"));
+    let out = run("HILERA_CORES", "0");
+    assert_eq!(stdout(&out), format!("{all} none\n"));
+    let text = "hilera: ignores HILERA_CORES=0. Use a number above 0\n";
+    assert!(stderr(&out).starts_with(text), "{}", stderr(&out));
+
+    // The user sees the message before the wait, and not only when the job starts.
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let mut command = queue.command(&["next", "true"]);
+    let next = command.env("HILERA_CORES", "0").spawn().unwrap();
+    until("it waits", || queue.status().contains("waiting 1: next"));
+    some_polls();
+    queue.finish("long", long);
+    let out = next.wait_with_output().unwrap();
+    let text = format!("{text}hilera: \"next\" waits. ");
+    assert!(stderr(&out).starts_with(&text), "{}", stderr(&out));
+}
+
+#[test]
+fn a_nested_job_keeps_the_cores_of_the_outer_job() {
+    let queue = Queue::new();
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    let inner = env!("CARGO_BIN_EXE_hilera");
+    let nested = [inner, "--exclusive", "inner", "sh", "-c", PRINT_CORES];
+    let out = queue.run(&[&["--short", "outer"], &nested[..]].concat());
+    assert_eq!(stdout(&out), quarter());
+    queue.finish("long", long);
+}
+
+#[test]
+fn cargo_uses_the_cores_of_the_job_without_a_change_of_the_command() {
+    let queue = Queue::new();
+    fs::create_dir(queue.path("src")).unwrap();
+    fs::write(queue.path("src/lib.rs"), "").unwrap();
+    let manifest = "[package]\nname = \"sample\"\nedition = \"2021\"\n[workspace]\n";
+    fs::write(queue.path("Cargo.toml"), manifest).unwrap();
+    // Cargo tells a build script its number of jobs.
+    let script =
+        r#"fn main() { std::fs::write("jobs", std::env::var("NUM_JOBS").unwrap()).unwrap() }"#;
+    fs::write(queue.path("build.rs"), script).unwrap();
+    let build = |cores: Option<&str>| {
+        let mut command = queue.command(&["--short", "build", env!("CARGO"), "build"]);
+        command.env("CARGO_TARGET_DIR", queue.path("target"));
+        // The configuration file of the user can have a number of jobs too.
+        command.env("CARGO_HOME", queue.path("cargo-home"));
+        command.envs(cores.map(|cores| ("CARGO_BUILD_JOBS", cores)));
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let jobs = fs::read_to_string(queue.path("jobs")).unwrap();
+        fs::remove_dir_all(queue.path("target")).unwrap();
+        jobs
+    };
+    assert_eq!(build(None), all_cores().to_string());
+    // A job with all cores keeps the number of the project.
+    fs::create_dir(queue.path(".cargo")).unwrap();
+    fs::write(queue.path(".cargo/config.toml"), "[build]\njobs = 5\n").unwrap();
+    assert_eq!(build(None), "5");
+    fs::remove_dir_all(queue.path(".cargo")).unwrap();
+
+    let long = queue.start_named(&[], "long");
+    queue.until_file("long-runs");
+    assert_eq!(build(None), all_cores().div_ceil(4).to_string());
+    assert_eq!(build(Some("7")), "7");
+    queue.finish("long", long);
 }

@@ -43,6 +43,56 @@ To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
 - `always`: a short job does not measure the computer before it starts.
 - `never`: a job never starts beside another one. A short job of another caller can still start beside it.
 
+## Cores of a job
+
+The queue tells each job how many CPU cores it can use. The variable `HILERA_CORES` has this number:
+
+| Job | Cores |
+| --- | --- |
+| A short job that starts beside the active job | a quarter, rounded up |
+| Any other job, also with `--short` or `--exclusive` | all |
+
+For example, a short job beside another one gets 3 of 10 cores. A quarter is also the part of the cores that must be free before such a job starts.
+
+A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore gets all cores: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
+
+A short job can take longer with a quarter of the cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
+
+The number is only a request. The queue does not stop a command that uses more cores.
+
+If a job gets fewer than all cores, the queue also sets `CARGO_BUILD_JOBS` to the number. A `cargo build` in the queue therefore uses it without a change of the command. The variable wins over the value `build.jobs` of a Cargo configuration file, also if that value is lower. If a job gets all cores, the queue does not set the variable, because Cargo then uses all cores or the value of the file.
+
+The queue does not set `RUST_TEST_THREADS`, because some projects set it in a Cargo configuration file to run their tests one at a time. The tests of `cargo test` therefore use all cores, unless the command limits them. A script can do this:
+
+```sh
+cores=${HILERA_CORES:-$(getconf _NPROCESSORS_ONLN)}
+cargo test -- --test-threads "$cores"
+```
+
+Do not use `--test-threads` like this in a project that must run its tests one at a time. The option wins over the configuration file of the project.
+
+If the caller already set `CARGO_BUILD_JOBS`, its value stays. To choose the number for one job, set `HILERA_CORES` before the call. `CARGO_BUILD_JOBS` then gets that number too:
+
+```sh
+HILERA_CORES=4 hilera "<job>" cargo build
+```
+
+In a command of another job, this changes only `HILERA_CORES`. Set `CARGO_BUILD_JOBS` there too.
+
+`xcodebuild` does not know these variables, so a script must pass the value. As above, the second part of the first line is for a run outside the queue:
+
+```sh
+cores=${HILERA_CORES:-$(getconf _NPROCESSORS_ONLN)}
+xcodebuild build-for-testing -scheme "<scheme>" -destination "id=<device ID>" -jobs "$cores"
+
+workers=$((cores / 3))
+[ "$workers" -ge 1 ] || workers=1
+xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>" \
+  -maximum-parallel-testing-workers "$workers"
+```
+
+`-jobs` limits only the build tasks, not the tests. `-maximum-parallel-testing-workers` is only a limit: the scheme still decides if the tests run in parallel. Each test worker for iOS has its own simulator, which can use more than one core and a lot of memory. The example therefore allows one worker for each 3 cores. This is 3 workers for 10 cores, and 1 worker for a short job beside another one. Measure your tests to find a better number.
+
 ## Files
 
 - `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Install" tells you how to build it.

@@ -3,6 +3,7 @@
 mod beside;
 mod cancel;
 mod computer;
+mod cores;
 pub mod dashboard;
 mod events;
 mod history;

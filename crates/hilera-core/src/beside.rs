@@ -23,8 +23,8 @@ const MIN_RUNS: usize = 2;
 /// Only the last runs count, because a job can change.
 const LAST_RUNS: usize = 5;
 
-/// The share of the cores that must be free.
-const FREE_CORES: f64 = 0.25;
+/// The share of the cores that must be free. The job then gets this share.
+pub(crate) const FREE_CORES: f64 = 0.25;
 /// The available memory that a job needs at least, in bytes. If an earlier run used more, the job
 /// needs that.
 const FREE_MEMORY: u64 = 2_000_000_000;
