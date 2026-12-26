@@ -553,8 +553,9 @@ fn a_problem_with_the_log_does_not_stop_a_job() {
 fn the_end_of_a_job_has_the_time_of_all_its_processes() {
     let queue = Queue::new();
     // Each process ends before or between two measurements. The first one has another parent
-    // process, which waits for it.
-    let work = "perl -e 'while ((times)[0] < 0.3) {}'";
+    // process, which waits for it. The loop counts its own time and the time of the system for it,
+    // as the queue does. On a busy computer, the second part can be large.
+    let work = "perl -e 'while ((times)[0] + (times)[1] < 0.3) {}'";
     let script = format!("({work}; :); {work} & {work}; wait");
     let out = queue.run(&["a job", "sh", "-c", &script]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
