@@ -3,7 +3,7 @@
 
 use std::{env, ffi::OsStr, thread};
 
-use crate::{beside::FREE_CORES, queue::Place, say};
+use crate::{Job, beside::FREE_CORES, queue::Place, say};
 
 /// The number of cores for a job. A script can read it.
 const CORES: &str = "HILERA_CORES";
@@ -29,38 +29,50 @@ fn parse(value: &OsStr) -> Option<usize> {
     value.to_str()?.parse().ok().filter(|cores| *cores > 0)
 }
 
-/// The variables for the command of a job that starts in this place. `chosen` is the number of the
+/// The variables for the command of this job, which starts in this place. `chosen` is the number of the
 /// caller.
-pub(crate) fn variables(place: Place, chosen: Option<usize>) -> Vec<(&'static str, String)> {
+pub(crate) fn variables(
+    job: &Job,
+    place: Place,
+    chosen: Option<usize>,
+) -> Vec<(&'static str, String)> {
     // Cargo uses the same number. On Linux, it includes the limits for this process.
     let all = thread::available_parallelism().map_or(1, usize::from);
-    choose(place, all, chosen, env::var_os(CARGO).is_some())
+    let cores = chosen.unwrap_or_else(|| share(job, place, all));
+    let has_cargo = env::var_os(CARGO).is_some();
+    choose(cores, all, chosen.is_some(), has_cargo)
 }
 
-/// How many of `all` cores a job in this place can use.
+/// How many of `all` cores this job can use in this place.
 ///
-/// The command gets the number only once, at its start. A job in the main place gets all cores, also
-/// if a short job runs beside it now or later. The short job ends soon, but a lower number would slow
-/// down the long job until its end. A short job gets the cores that must be free before it starts.
-fn share(place: Place, all: usize) -> usize {
+/// The command gets the number only once, at its start. A job in the main place leaves a fifth of the
+/// cores to the apps of the user. An exclusive job gets all cores, because it can measure time. The
+/// number does not get lower for a short job that runs beside it now or later. The short job ends
+/// soon, but a lower number would slow down the long job until its end. A short job gets the cores
+/// that must be free before it starts.
+///
+/// A lower priority is not a good way to help the apps. macOS ignores "nice", and its class
+/// "utility" makes a build much slower.
+fn share(job: &Job, place: Place, all: usize) -> usize {
     match place {
-        Place::Main => all,
+        Place::Main if job.exclusive => all,
+        Place::Main => all - all / 5,
         Place::Beside => (all as f64 * FREE_CORES).ceil() as usize,
     }
 }
 
-/// `has_cargo` tells if the caller set the variable of Cargo. That value stays.
+/// `is_chosen` tells if the number is from the caller. `has_cargo` tells if the caller set the
+/// variable of Cargo. That value stays.
 fn choose(
-    place: Place,
+    cores: usize,
     all: usize,
-    chosen: Option<usize>,
+    is_chosen: bool,
     has_cargo: bool,
 ) -> Vec<(&'static str, String)> {
-    let cores = chosen.unwrap_or_else(|| share(place, all));
     let mut variables = vec![(CORES, cores.to_string())];
     // The variable wins over the configuration file of a project. All cores are the default of
     // Cargo, so the variable would then only hide a lower number in that file.
-    if !has_cargo && (chosen.is_some() || cores < all) {
+    if !has_cargo && (is_chosen || cores < all) {
         variables.push((CARGO, cores.to_string()));
     }
     variables
@@ -71,29 +83,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_short_job_beside_another_one_gets_a_quarter_of_the_cores() {
-        for (all, beside) in [(1, 1), (2, 1), (4, 1), (8, 2), (10, 3), (16, 4)] {
-            assert_eq!(share(Place::Main, all), all);
-            assert_eq!(share(Place::Beside, all), beside, "{all} cores");
+    fn a_job_leaves_cores_to_the_apps_unless_it_is_exclusive() {
+        let job = |exclusive| Job {
+            name: "job".into(),
+            low: false,
+            short: false,
+            exclusive,
+            program: "true".into(),
+            args: Vec::new(),
+        };
+        for (all, main, beside) in [
+            (1, 1, 1),
+            (2, 2, 1),
+            (4, 4, 1),
+            (5, 4, 2),
+            (8, 7, 2),
+            (10, 8, 3),
+            (16, 13, 4),
+        ] {
+            assert_eq!(share(&job(true), Place::Main, all), all);
+            assert_eq!(share(&job(false), Place::Main, all), main, "{all} cores");
+            assert_eq!(
+                share(&job(false), Place::Beside, all),
+                beside,
+                "{all} cores"
+            );
         }
     }
 
     #[test]
     fn cargo_gets_a_number_only_if_it_differs_from_its_default_or_the_caller_chose_it() {
-        let text = |place, chosen, has_cargo| {
-            let variables = choose(place, 8, chosen, has_cargo);
+        let text = |cores, is_chosen, has_cargo| {
+            let variables = choose(cores, 8, is_chosen, has_cargo);
             let text = variables.iter().map(|(name, n)| format!("{name}={n}"));
             text.collect::<Vec<_>>().join(" ")
         };
         let both = |n| format!("HILERA_CORES={n} CARGO_BUILD_JOBS={n}");
-        assert_eq!(text(Place::Main, None, false), "HILERA_CORES=8");
-        assert_eq!(text(Place::Beside, None, false), both(2));
-        assert_eq!(text(Place::Beside, None, true), "HILERA_CORES=2");
-        for place in Place::ALL {
-            assert_eq!(text(place, Some(5), false), both(5));
-            assert_eq!(text(place, Some(8), false), both(8));
-            assert_eq!(text(place, Some(5), true), "HILERA_CORES=5");
-        }
+        assert_eq!(text(8, false, false), "HILERA_CORES=8");
+        assert_eq!(text(2, false, false), both(2));
+        assert_eq!(text(2, false, true), "HILERA_CORES=2");
+        assert_eq!(text(5, true, false), both(5));
+        assert_eq!(text(8, true, false), both(8));
+        assert_eq!(text(5, true, true), "HILERA_CORES=5");
     }
 
     #[test]

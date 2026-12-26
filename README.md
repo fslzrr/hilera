@@ -50,15 +50,20 @@ The queue tells each job how many CPU cores it can use. The variable `HILERA_COR
 | Job | Cores |
 | --- | --- |
 | A short job that starts beside the active job | a quarter, rounded up |
-| Any other job, also with `--short` or `--exclusive` | all |
+| An exclusive job | all |
+| Any other job, also with `--short` or `--low` | all without a fifth, which is rounded down |
 
-For example, a short job beside another one gets 3 of 10 cores. A quarter is also the part of the cores that must be free before such a job starts.
+For example, a normal job gets 8 of 10 cores, and a short job beside another one gets 3. A quarter is also the part of the cores that must be free before a short job starts beside another one.
 
-A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore gets all cores: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
+The fifth is for your apps. It helps them only if the command uses the number. On a computer with fewer than 5 cores, the fifth is 0, so a normal job gets all cores. The limit made a build of hilera about 15% longer (median of 5 pairs of builds, on a computer that was not quiet). An exclusive job can measure time, so it gets all cores.
 
-A short job can take longer with a quarter of the cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
+A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore does not get fewer cores for a short job: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
+
+A job can take longer with fewer cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
 
 The number is only a request. The queue does not stop a command that uses more cores.
+
+The queue does not change the priority of a job. macOS ignores the value of `nice` when it divides the cores (measured on macOS 26 with an M1 Pro). Its class `utility` works, but it made a build 1.2 to 2.5 times as long.
 
 If a job gets fewer than all cores, the queue also sets `CARGO_BUILD_JOBS` to the number. A `cargo build` in the queue therefore uses it without a change of the command. The variable wins over the value `build.jobs` of a Cargo configuration file, also if that value is lower. If a job gets all cores, the queue does not set the variable, because Cargo then uses all cores or the value of the file.
 
@@ -91,7 +96,7 @@ xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>
   -maximum-parallel-testing-workers "$workers"
 ```
 
-`-jobs` limits only the build tasks, not the tests. `-maximum-parallel-testing-workers` is only a limit: the scheme still decides if the tests run in parallel. Each test worker for iOS has its own simulator, which can use more than one core and a lot of memory. The example therefore allows one worker for each 3 cores. This is 3 workers for 10 cores, and 1 worker for a short job beside another one. Measure your tests to find a better number.
+`-jobs` limits only the build tasks, not the tests. `-maximum-parallel-testing-workers` is only a limit: the scheme still decides if the tests run in parallel. Each test worker for iOS has its own simulator, which can use more than one core and a lot of memory. The example therefore allows one worker for each 3 cores. On a computer with 10 cores, this is 3 workers for an exclusive job, 2 for a normal job, and 1 for a short job beside another one. Measure your tests to find a better number.
 
 ## Files
 

@@ -122,7 +122,7 @@ impl Job {
         let mut command = self.command();
         command
             .env("HILERA_HELD", held)
-            .envs(cores::variables(turn.place, cores));
+            .envs(cores::variables(self, turn.place, cores));
         let code = match sys::start(&mut command, &turn.lock) {
             Ok((mut child, mut group)) => {
                 let measurement = Measurement::start();
