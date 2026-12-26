@@ -5,8 +5,11 @@
 //! - `window` has the content of the window.
 //! - `tray` has the icon in the tray, with its menu.
 //! - `cancel` stops jobs.
+//! - `bundle` finds `Hilera.app` on macOS.
 //! - `instance` makes sure that a queue has one app at most.
 
+#[cfg(target_os = "macos")]
+pub mod bundle;
 mod cancel;
 mod instance;
 mod live;

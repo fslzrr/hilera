@@ -99,14 +99,19 @@ xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>
 - `crates/hilera`: the command-line tool in Rust.
 - `crates/hilera-core`: the Rust library that the command-line tool and the app share.
 - `crates/hilera-app`: the window and the tray icon, with GPUI. Only the commands `hilera dashboard` and `hilera app` use it.
+- `macos`: the icon and the other files of `Hilera.app`, with the script `make-app.sh` that makes this app. If you change `Hilera.svg`, run `macos/make-icon.sh`. It needs `rsvg-convert`.
 
 ## The window
+
+On macOS, open the app "Hilera" from Spotlight, Finder or the Dock. "Install" tells you how to make this app. You can also use the command `hilera dashboard`, which works on Linux too. Both ways open the same app: if it already runs, it shows its window.
 
 The command `hilera dashboard` starts the app and returns when the window is open. The app continues to run after the terminal or the agent that started it ends. If the app already runs, the command shows the window of that app. Each queue has one app and one tray icon at most.
 
 If the window cannot open, the command shows the reason, and its exit code is 1. This occurs on a Linux computer without a display, and with a program that was built without the app. If there is no window after 60 seconds, the command stops the new app and fails too. If an app already runs but does not show its window within 55 seconds, the command fails and that app continues.
 
 The command `hilera app` does the same, but it runs until you quit the app, and the terminal shows the messages of the app. Use it to find a problem, or to start the app with a service manager. `hilera dashboard` starts this command in the background.
+
+On macOS, both commands use `Hilera.app` if it is in `~/Applications` or `/Applications` and has a link to the same program. The Dock then shows its name and its icon. To keep the app in the Dock, right-click its icon and click "Options" and then "Keep in Dock". An app for another `HILERA_DIR` does not use `Hilera.app`, because a click on "Hilera" must always open the default queue. The Dock then shows the name `hilera` and the icon of a command-line program.
 
 On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
@@ -153,6 +158,14 @@ mv hilera.new hilera
 ```
 
 The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. They cannot show or cancel a job that runs beside another one, and they never start one. A pull of the repository does not update `hilera`.
+
+On macOS, run this command one time to make `Hilera.app`:
+
+```sh
+macos/make-app.sh hilera ~/Applications
+```
+
+The app has a link to the program `hilera` in this folder and no copy of it. An update of `hilera` therefore also updates the app. Run the command again only if you move this folder, or if the files in `macos` change. To remove the app, delete `~/Applications/Hilera.app`. The queue does not need it.
 
 On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
 
