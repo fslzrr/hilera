@@ -14,7 +14,10 @@ use hilera_core::{Entry, HELD_ALONE, Job, Paths, Queue, reason, say, sys};
 
 fn main() -> ExitCode {
     let queue = Queue::open(Paths::from_env());
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    if args.is_empty() && is_opened_by_macos() {
+        args.push("app".into());
+    }
     let code = match args.as_slice() {
         [only] if only == "status" => status(&queue).map(|()| 0),
         [only] if only == "dashboard" => Ok(dashboard(&queue.paths)),
@@ -47,6 +50,14 @@ fn main() -> ExitCode {
         1
     })
     .into()
+}
+
+/// Tells if the user opened `Hilera.app`, for example in Finder. macOS gives it no arguments.
+fn is_opened_by_macos() -> bool {
+    #[cfg(all(feature = "app", target_os = "macos"))]
+    return hilera_app::bundle::is_opened();
+    #[cfg(not(all(feature = "app", target_os = "macos")))]
+    return false;
 }
 
 fn wrong_use() -> u8 {
@@ -148,6 +159,12 @@ fn dashboard(paths: &Paths) -> u8 {
 /// Runs the app until the user quits it. This is the only command that starts GPUI.
 #[cfg(feature = "app")]
 fn app(paths: Paths, in_background: bool) -> u8 {
+    // The Dock then shows the name and the icon of `Hilera.app`.
+    #[cfg(target_os = "macos")]
+    if let Some(program) = hilera_app::bundle::program(&paths) {
+        let error = sys::replace(Command::new(program).args(env::args_os().skip(1)));
+        say!("cannot use Hilera.app: {}", reason(&error));
+    }
     exit_code(hilera_app::run(paths, in_background))
 }
 

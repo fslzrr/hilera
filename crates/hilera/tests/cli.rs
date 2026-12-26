@@ -833,6 +833,44 @@ fn the_default_folder_is_made_in_the_home_folder() {
     assert!(queue.path(data).join("events.jsonl").exists());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_app_always_starts_the_installed_program() {
+    let queue = Queue::new();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos/make-app.sh");
+    let folder = queue.path("My Applications");
+    let contents = folder.join("Hilera.app/Contents");
+    let make = |program: &str| {
+        let mut command = Command::new(script);
+        let command = command.arg(program).arg(&folder);
+        command.current_dir(queue.0.path()).output().unwrap()
+    };
+    assert_eq!(make("hilera").status.code(), Some(1), "no such program");
+    assert!(!folder.exists());
+
+    // The second run finds the app of the first run.
+    for name in ["old", "hilera"] {
+        fs::copy(env!("CARGO_BIN_EXE_hilera"), queue.path(name)).unwrap();
+        let out = make(name);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let target = fs::canonicalize(contents.join("MacOS/Hilera")).unwrap();
+        assert_eq!(target, fs::canonicalize(queue.path(name)).unwrap());
+    }
+    for file in ["Info.plist", "Resources/Hilera.icns"] {
+        assert!(contents.join(file).is_file(), "{file}");
+    }
+    let mut plutil = Command::new("plutil");
+    let lint = plutil.arg("-lint").arg(contents.join("Info.plist"));
+    assert!(lint.output().unwrap().status.success());
+
+    // As "Install" in the README: "mv" replaces the program.
+    fs::write(queue.path("new"), "#!/bin/sh\necho new\n").unwrap();
+    fs::set_permissions(queue.path("new"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(queue.path("new"), queue.path("hilera")).unwrap();
+    let out = Command::new(contents.join("MacOS/Hilera")).output();
+    assert_eq!(stdout(&out.unwrap()), "new\n");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_display_the_app_gives_an_error() {

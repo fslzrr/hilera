@@ -21,6 +21,13 @@ impl Paths {
         Self::from_vars(&home, |name| env::var_os(name))
     }
 
+    /// Tells if this is the queue that a process without `HILERA_DIR` uses.
+    pub fn is_default_queue(&self) -> bool {
+        let home = env::home_dir().unwrap_or_else(|| "/".into());
+        let var = |name: &str| env::var_os(name).filter(|_| !name.starts_with("HILERA_"));
+        self.dir == Self::from_vars(&home, var).dir
+    }
+
     fn from_vars(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> Self {
         // An empty variable counts as not set.
         let path = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
