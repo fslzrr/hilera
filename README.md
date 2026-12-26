@@ -53,11 +53,13 @@ The queue tells each job how many CPU cores it can use. The variable `HILERA_COR
 | An exclusive job | all |
 | Any other job, also with `--short` or `--low` | all without a fifth, which is rounded down |
 
-For example, a normal job gets 8 of 10 cores, and a short job beside another one gets 3. The fifth stays free for your apps, so that the computer does not feel slow during a build. An exclusive job can measure time, so it gets all cores. A quarter is also the part of the cores that must be free before such a job starts.
+For example, a normal job gets 8 of 10 cores, and a short job beside another one gets 3. A quarter is also the part of the cores that must be free before a short job starts beside another one.
+
+The fifth is for your apps. It helps them only if the command uses the number. On a computer with fewer than 5 cores, the fifth is 0, so a normal job gets all cores. The limit made a build of hilera about 15% longer (median of 5 pairs of builds, on a computer that was not quiet). An exclusive job can measure time, so it gets all cores.
 
 A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore does not get fewer cores for a short job: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
 
-A short job can take longer with a quarter of the cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
+A job can take longer with fewer cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
 
 The number is only a request. The queue does not stop a command that uses more cores.
 

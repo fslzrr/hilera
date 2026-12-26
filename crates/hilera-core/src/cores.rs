@@ -3,7 +3,7 @@
 
 use std::{env, ffi::OsStr, thread};
 
-use crate::{beside::FREE_CORES, queue::Place, say};
+use crate::{Job, beside::FREE_CORES, queue::Place, say};
 
 /// The number of cores for a job. A script can read it.
 const CORES: &str = "HILERA_CORES";
@@ -29,21 +29,21 @@ fn parse(value: &OsStr) -> Option<usize> {
     value.to_str()?.parse().ok().filter(|cores| *cores > 0)
 }
 
-/// The variables for the command of a job that starts in this place. `chosen` is the number of the
+/// The variables for the command of this job, which starts in this place. `chosen` is the number of the
 /// caller.
 pub(crate) fn variables(
+    job: &Job,
     place: Place,
-    exclusive: bool,
     chosen: Option<usize>,
 ) -> Vec<(&'static str, String)> {
     // Cargo uses the same number. On Linux, it includes the limits for this process.
     let all = thread::available_parallelism().map_or(1, usize::from);
-    let cores = chosen.unwrap_or_else(|| share(place, exclusive, all));
+    let cores = chosen.unwrap_or_else(|| share(job, place, all));
     let has_cargo = env::var_os(CARGO).is_some();
     choose(cores, all, chosen.is_some(), has_cargo)
 }
 
-/// How many of `all` cores a job in this place can use.
+/// How many of `all` cores this job can use in this place.
 ///
 /// The command gets the number only once, at its start. A job in the main place leaves a fifth of the
 /// cores to the apps of the user. An exclusive job gets all cores, because it can measure time. The
@@ -53,9 +53,9 @@ pub(crate) fn variables(
 ///
 /// A lower priority is not a good way to help the apps. macOS ignores "nice", and its class
 /// "utility" makes a build much slower.
-fn share(place: Place, exclusive: bool, all: usize) -> usize {
+fn share(job: &Job, place: Place, all: usize) -> usize {
     match place {
-        Place::Main if exclusive => all,
+        Place::Main if job.exclusive => all,
         Place::Main => all - all / 5,
         Place::Beside => (all as f64 * FREE_CORES).ceil() as usize,
     }
@@ -84,6 +84,14 @@ mod tests {
 
     #[test]
     fn a_job_leaves_cores_to_the_apps_unless_it_is_exclusive() {
+        let job = |exclusive| Job {
+            name: "job".into(),
+            low: false,
+            short: false,
+            exclusive,
+            program: "true".into(),
+            args: Vec::new(),
+        };
         for (all, main, beside) in [
             (1, 1, 1),
             (2, 2, 1),
@@ -93,9 +101,13 @@ mod tests {
             (10, 8, 3),
             (16, 13, 4),
         ] {
-            assert_eq!(share(Place::Main, true, all), all);
-            assert_eq!(share(Place::Main, false, all), main, "{all} cores");
-            assert_eq!(share(Place::Beside, false, all), beside, "{all} cores");
+            assert_eq!(share(&job(true), Place::Main, all), all);
+            assert_eq!(share(&job(false), Place::Main, all), main, "{all} cores");
+            assert_eq!(
+                share(&job(false), Place::Beside, all),
+                beside,
+                "{all} cores"
+            );
         }
     }
 
