@@ -42,12 +42,12 @@ If more than one short job waits, they start in the order of the queue. A short 
 
 The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes when the active job ends, the next job starts only if the computer has room, if the short job ends, or if the short job ran for 20 minutes. Its run time counts for the next estimate.
 
-An exclusive job always runs alone. It waits until all active jobs end, and no other job starts while it runs. While it waits for another job, short jobs can still start beside that job, but longer jobs behind the exclusive job cannot. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
+An exclusive job always runs alone. It waits until all active jobs end, and no other job starts while it runs. While it waits, a short job can still start beside the active job, but a longer job behind the exclusive job cannot. If two jobs run, the exclusive job is the first one in the queue and the job that started first ends, no other job starts before the exclusive one. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
 
 To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
 
 - `auto`: the rule above. This is the default.
-- `always`: a job does not measure the computer before it starts beside another one. The rule for the folders stays.
+- `always`: a job does not measure the computer before it starts beside another one. It can pass jobs that must measure. The rule for the folders stays.
 - `never`: a job never starts beside another one. A job of another caller can still start beside it.
 
 ## Cores of a job
@@ -170,7 +170,7 @@ cp target/release/hilera hilera.new
 mv hilera.new hilera
 ```
 
-The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. Very old versions cannot show or cancel a job that runs beside another one, and they never start one. Versions that let only short jobs run beside another one can start a job beside a longer job in the second place without a measurement. A pull of the repository does not update `hilera`.
+The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. Very old versions cannot show or cancel a job that runs beside another one, and they never start one. Versions that let only short jobs run beside another one can start a job beside a longer job in the second place without a measurement and also in the same folder. A longer job of the new version can pass an exclusive job that already waits with such a version. A pull of the repository does not update `hilera`.
 
 On macOS, run this command one time to make `Hilera.app`:
 

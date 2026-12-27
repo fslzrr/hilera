@@ -360,11 +360,17 @@ impl Dashboard {
         if let Ok(processes) = sys::processes() {
             self.use_processes(&processes);
         }
-        for (active, folder) in self.snapshot.active.iter_mut().zip(&self.active_folders) {
+        let folders = &self.active_folders;
+        for (n, active) in self.snapshot.active.iter_mut().enumerate() {
+            let folder = &folders[n];
             let since = active.job.started.unwrap_or(active.job.queued);
             // Two jobs in the same folder would both show the steps of one of them. Only a short job
             // can run in the folder of another one.
-            active.steps = if active.is_beside && active.is_short {
+            let is_shared = folders
+                .iter()
+                .enumerate()
+                .any(|(m, other)| m != n && other == folder);
+            active.steps = if active.is_short && (active.is_beside || is_shared) {
                 Vec::new()
             } else {
                 steps(Path::new(folder), since)

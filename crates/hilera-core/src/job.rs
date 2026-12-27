@@ -91,9 +91,22 @@ impl Job {
         let folder = folder.to_string_lossy();
         // The user sees a message about a wrong value before the wait.
         let cores = cores::chosen();
-        let room = beside::room_for(self, &folder, &queue.paths);
+        let mut room = beside::room_for(self, &folder, &queue.paths);
+        // For example after "sudo", this file can belong to another user. Only an exclusive job
+        // needs it. The other jobs then use the main place.
+        let beside = match queue.open_lock(Place::Beside) {
+            Ok(lock) => Some(lock),
+            Err(error) if self.exclusive => return Err(error),
+            Err(error) => {
+                if room.take().is_some() {
+                    say!("{error}. The job cannot run beside the active job");
+                }
+                None
+            }
+        };
         let facts = Facts {
             beside: room.is_some(),
+            always: room.as_ref().is_some_and(|room| room.always),
             short: room.as_ref().is_some_and(|room| room.short),
             exclusive: self.exclusive,
             memory: room.as_ref().map_or(0, |room| room.memory),
@@ -102,7 +115,7 @@ impl Job {
         let ticket = queue.add_ticket(&self.name, self.low, &facts)?;
         let mut record = Record::queued(queue, self, &facts, &ticket.id);
         let queued = Instant::now();
-        let Some(turn) = self.wait(queue, &ticket.id, room, &signals)? else {
+        let Some(turn) = self.wait(queue, &ticket.id, room, beside, &signals)? else {
             return Ok(STOPPED);
         };
 
@@ -178,27 +191,17 @@ impl Job {
     }
 
     /// Returns the turn when this job has the locks that it needs, and `None` if a stop signal came
-    /// first. `room` is `None` for a job that cannot start beside another one.
+    /// first. `room` is `None` for a job that cannot start beside another one. `beside` is the file for
+    /// the lock of the second place.
     fn wait(
         &self,
         queue: &Queue,
         id: &str,
         mut room: Option<Room>,
+        mut beside: Option<File>,
         signals: &Receiver<Signal>,
     ) -> io::Result<Option<Turn>> {
         let main = queue.open_lock(Place::Main)?;
-        // For example after "sudo", this file can belong to another user. Only an exclusive job
-        // needs it. The other jobs then use the main place.
-        let mut beside = match queue.open_lock(Place::Beside) {
-            Ok(lock) => Some(lock),
-            Err(error) if self.exclusive => return Err(error),
-            Err(error) => {
-                if room.take().is_some() {
-                    say!("{error}. The job cannot run beside the active job");
-                }
-                None
-            }
-        };
         // An exclusive job can hold the main lock while it still waits for the end of a job in the
         // other place. No other job can start in the meantime.
         let mut has_main = false;
@@ -324,7 +327,7 @@ fn place_beside(
     let Some(available) = room.measure(active.since) else {
         return Ok(None);
     };
-    let first = queue.first_beside(tickets, &active.folder, available);
+    let first = queue.first_beside(tickets, place, &active.folder, available);
     if first.is_none_or(|first| first != id) || !try_lock(lock)? {
         return Ok(None);
     }
@@ -332,10 +335,8 @@ fn place_beside(
     // free for the first waiting job.
     let is_same = |now: ActiveJob| (now.pid, now.since) == (active.pid, active.since);
     if queue.active_job(active.place).is_some_and(is_same) {
-        if place == Place::Main {
-            // After "kill -9", the file of the old job is still there.
-            queue.clear_active(place);
-        }
+        // After "kill -9", the file of the old job is still there.
+        queue.clear_active(place);
         return Ok(Some(place));
     }
     lock.unlock()?;

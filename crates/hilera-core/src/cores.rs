@@ -92,6 +92,7 @@ mod tests {
     fn a_job_leaves_cores_to_the_apps_unless_it_is_exclusive() {
         let job = |exclusive: bool, short| Facts {
             beside: !exclusive,
+            always: false,
             short,
             exclusive,
             memory: 0,

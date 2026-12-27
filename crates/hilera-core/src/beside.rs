@@ -138,7 +138,7 @@ fn contradiction(runs: &[&LoggedJob]) -> Option<Duration> {
 /// Measures if a job can start now beside another one.
 pub(crate) struct Room {
     /// The user wants no measurement.
-    always: bool,
+    pub always: bool,
     /// The job is short, as far as the queue knows.
     pub short: bool,
     /// The available memory that the job needs, in bytes.
@@ -150,10 +150,11 @@ pub(crate) struct Room {
 impl Room {
     /// The available memory in bytes, if enough cores are free for a job beside the active one, which
     /// started at `since`. Call it often while the job can start. The first answers are `None`,
-    /// because a measurement needs some time.
+    /// because a measurement needs some time. Without a measurement, nobody knows the memory, so the
+    /// answer is 0. Only jobs that need no measurement fit then.
     pub fn measure(&mut self, since: f64) -> Option<u64> {
         if self.always {
-            return Some(u64::MAX);
+            return Some(0);
         }
         if now() - since < MIN_AGE {
             self.forget();
@@ -303,7 +304,7 @@ mod tests {
         assert_eq!(room.measure(now()), None);
         assert!(room.meter.is_none());
         room.always = true;
-        assert_eq!(room.measure(now()), Some(u64::MAX));
+        assert_eq!(room.measure(now()), Some(0));
     }
 
     #[test]

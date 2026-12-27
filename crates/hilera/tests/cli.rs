@@ -1047,6 +1047,69 @@ fn many_long_jobs_in_different_folders_run_two_at_a_time() {
 }
 
 #[test]
+fn a_job_without_a_measurement_passes_a_job_that_must_measure() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    fs::create_dir(queue.path("auto")).unwrap();
+    let mut auto = queue.command(&["auto", "true"]);
+    let auto = auto
+        .current_dir(queue.path("auto"))
+        .env("HILERA_BESIDE", "auto")
+        .spawn()
+        .unwrap();
+    until("it waits", || queue.status().contains("waiting 1: auto"));
+    let two = queue.start_in_folder(&[], "two");
+    queue.until_file("two/runs");
+    assert!(queue.status().contains("active: one (0 min)\n"));
+    queue.finish_in_folder("two", two);
+    queue.finish_in_folder("one", one);
+    assert_eq!(code(auto), Some(0));
+}
+
+#[test]
+fn a_long_job_starts_beside_another_one_only_after_a_measurement() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    fs::create_dir(queue.path("two")).unwrap();
+    let mut two = queue.command(&["two", "touch", "runs"]);
+    let two = two
+        .current_dir(queue.path("two"))
+        .env("HILERA_BESIDE", "auto")
+        .spawn()
+        .unwrap();
+    // The other tests can use all cores, so the job does not always start before the end of "one".
+    let began = Instant::now();
+    while !queue.path("two/runs").exists() && began.elapsed() < Duration::from_secs(16) {
+        sleep(Duration::from_millis(50));
+    }
+    queue.finish_in_folder("one", one);
+    assert_eq!(code(two), Some(0));
+    let events = queue.events();
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "started")
+        .collect();
+    let wait = starts[1]["t"].as_f64().unwrap() - starts[0]["t"].as_f64().unwrap();
+    assert!(wait >= 10.0, "the active job was new: {wait} s");
+}
+
+#[test]
+fn an_old_file_of_the_second_place_does_not_stop_a_job() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    for name in ["beside-active", "beside-active-facts"] {
+        fs::write(queue.path(name), "old").unwrap();
+        fs::set_permissions(queue.path(name), fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let two = queue.start_in_folder(&[], "two");
+    queue.finish_in_folder("two", two);
+    queue.finish_in_folder("one", one);
+}
+
+#[test]
 fn a_job_is_short_after_two_short_runs() {
     let queue = Queue::new();
     let lint = ["lint", "sh", "-c", "echo lint"];
@@ -1200,10 +1263,11 @@ fn a_job_that_waits_with_the_lock_keeps_the_order_and_shows_no_old_job() {
     let text = format!("{}\t{:.6}\tslow", std::process::id(), now() - 125.0);
     let _active = queue.locked("beside-active", &text);
     let script = "echo $0 >> order";
-    let low = queue.start_waiting(&["--low", "low", "sh", "-c", script, "low"], "low");
+    let args = ["--low", "--exclusive", "low", "sh", "-c", script, "low"];
+    let low = queue.start_waiting(&args, "low");
     some_polls();
     assert_eq!(queue.status(), "active: slow (2 min)\nwaiting 1: low\n");
-    // The low job has the lock now, but it must give it to the normal job.
+    // The low job is exclusive, so it keeps the lock. But it must give it to the normal job.
     let normal = queue.start_waiting(&["normal", "sh", "-c", script, "normal"], "normal");
     some_polls();
     lock.unlock().unwrap();

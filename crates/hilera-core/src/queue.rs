@@ -87,6 +87,8 @@ pub(crate) struct ActiveJob {
 pub(crate) struct Facts {
     /// It can run beside another job.
     pub beside: bool,
+    /// It does that without a measurement of the computer.
+    pub always: bool,
     pub short: bool,
     pub exclusive: bool,
     /// The available memory that it needs to start beside another job, in bytes.
@@ -97,7 +99,7 @@ pub(crate) struct Facts {
 impl Facts {
     fn to_json(&self, pid: u32) -> String {
         json!({
-            "pid": pid, "beside": self.beside, "short": self.short, "exclusive": self.exclusive,
+            "pid": pid, "beside": self.beside, "always": self.always, "short": self.short, "exclusive": self.exclusive,
             "memory": self.memory, "folder": self.folder,
         })
         .to_string()
@@ -211,28 +213,31 @@ impl Queue {
         Ok(tickets)
     }
 
-    /// The first of these tickets that can start beside a job in this folder, with this available
-    /// memory. `None` if no job can.
+    /// The first of these tickets that can start in this place beside a job in this folder, with this
+    /// available memory. `None` if no job can.
     pub(crate) fn first_beside<'a>(
         &self,
         tickets: &'a [String],
+        place: Place,
         folder: &str,
         available: u64,
     ) -> Option<&'a String> {
         let jobs: Vec<_> = tickets
             .iter()
-            .map(|id| (id, self.ticket_facts(id)))
+            .map(|id| (id, self.ticket_facts(id, place)))
             .collect();
         first_beside(&jobs, folder, available, now())
     }
 
-    fn ticket_facts(&self, id: &str) -> Facts {
-        // An older version has only the mark.
+    fn ticket_facts(&self, id: &str, place: Place) -> Facts {
+        // An older version has only the mark. It starts beside another job only in the second place.
+        // Without this check, the new jobs would wait for it while the main place is free.
         let short = self.paths.dir.join(format!("{MARK}{id}")).exists();
         let facts = self.facts(&format!("{FACTS}{id}"));
         facts.map_or_else(
             || Facts {
-                beside: short,
+                beside: short && place == Place::Beside,
+                always: false,
                 short,
                 exclusive: false,
                 memory: FREE_MEMORY,
@@ -248,6 +253,7 @@ impl Queue {
         let value: Value = serde_json::from_slice(&bytes).ok()?;
         let facts = Facts {
             beside: value["beside"].as_bool()?,
+            always: value["always"].as_bool()?,
             short: value["short"].as_bool()?,
             exclusive: value["exclusive"].as_bool()?,
             memory: value["memory"].as_u64()?,
@@ -296,7 +302,11 @@ impl Queue {
     /// Describes the active job in this place. The result holds the lock on the file.
     pub(crate) fn set_active(&self, place: Place, name: &str, facts: &Facts) -> io::Result<File> {
         let pid = process::id();
-        fs::write(self.paths.dir.join(facts_file(place)), facts.to_json(pid))?;
+        // A new file replaces the old one in one step, also if the old one belongs to another user.
+        let path = self.paths.dir.join(facts_file(place));
+        let draft = self.paths.dir.join(format!("{}-{pid}", facts_file(place)));
+        fs::write(&draft, facts.to_json(pid))?;
+        fs::rename(draft, path)?;
         let file = place.active_file();
         let draft = self.paths.dir.join(format!("{file}-{pid}"));
         let path = self.paths.dir.join(file);
@@ -334,7 +344,7 @@ fn first_beside<'a>(
     available: u64,
     now: f64,
 ) -> Option<&'a String> {
-    let fits = |facts: &Facts| facts.beside && facts.memory <= available;
+    let fits = |facts: &Facts| facts.beside && (facts.always || facts.memory <= available);
     if let Some((id, _)) = jobs.iter().find(|(_, facts)| facts.short && fits(facts)) {
         return Some(id);
     }
@@ -436,6 +446,7 @@ mod tests {
     fn facts(folder: &str) -> Facts {
         Facts {
             beside: true,
+            always: false,
             short: false,
             exclusive: false,
             memory: 2,
@@ -478,6 +489,33 @@ mod tests {
         assert_eq!(first(&jobs, 2), Some(3));
         assert_eq!(first(&jobs, 9), Some(0));
         assert_eq!(first(&jobs, 1), None);
+    }
+
+    #[test]
+    fn a_job_without_a_measurement_passes_the_jobs_that_need_one() {
+        let always = Facts {
+            always: true,
+            ..facts("/c")
+        };
+        let jobs = [(9.0, facts("/b")), (8.0, always)];
+        assert_eq!(first(&jobs, 0), Some(1));
+        assert_eq!(first(&jobs, 2), Some(0));
+        let jobs = [(1200.0, facts("/b")), jobs[1].clone()];
+        assert_eq!(first(&jobs, 0), None, "the first job waited 20 minutes");
+    }
+
+    #[test]
+    fn a_job_of_an_older_version_starts_beside_another_one_only_in_the_second_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::open(Paths {
+            dir: dir.path().into(),
+            log: dir.path().join("events.jsonl"),
+        });
+        let tickets = ["0-1797733603.952373-7".to_string()];
+        fs::write(dir.path().join(format!("{MARK}{}", tickets[0])), "").unwrap();
+        let first = |place| queue.first_beside(&tickets, place, "/a", FREE_MEMORY);
+        assert_eq!(first(Place::Beside), Some(&tickets[0]));
+        assert_eq!(first(Place::Main), None);
     }
 
     #[test]
