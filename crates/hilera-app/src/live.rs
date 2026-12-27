@@ -22,7 +22,7 @@ use hilera_core::{
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// How often the thread measures the computer and looks for builds outside the queue.
+/// How often the thread measures the computer and looks for heavy work outside the queue.
 const MEASURE: Duration = Duration::from_secs(5);
 /// The start or the end of a job changes more than one file. The thread waits for all of them.
 const SETTLE: Duration = Duration::from_millis(50);

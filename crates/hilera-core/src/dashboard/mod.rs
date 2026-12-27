@@ -1,8 +1,9 @@
-//! The facts that the window of the app shows: the jobs, the use of the computer and the builds
+//! The facts that the window of the app shows: the jobs, the use of the computer and the heavy work
 //! outside the queue. This only reads. It has no code for a window.
 
 mod computer;
 mod estimate;
+mod heavy;
 mod job;
 mod lookup;
 mod text;
@@ -17,6 +18,7 @@ use std::{
 
 pub use computer::{ComputerPoint, SPAN as COMPUTER_SPAN, describe as describe_computer};
 pub use estimate::Schedule;
+pub use heavy::SPAN as HEAVY_SPAN;
 #[cfg(test)]
 pub(crate) use job::tests::view as sample_job;
 pub use job::{JobType, JobView, Outcome, Thread};
@@ -30,6 +32,7 @@ use crate::{
     sys::{self, Process},
     usage::Meter,
 };
+use heavy::HeavyMeter;
 use lookup::{FINISHED, LIVE, Lookup, Places};
 
 /// How long the list keeps a finished job, in seconds.
@@ -55,6 +58,9 @@ pub struct Dashboard {
     computer: ComputerMeter,
     /// One for each active job that has a queue process.
     meters: Vec<ActiveMeter>,
+    heavy: HeavyMeter,
+    /// The start of the clock of `heavy`.
+    began: Instant,
     snapshot: Snapshot,
 }
 
@@ -83,7 +89,7 @@ pub struct Snapshot {
     pub waiting: Vec<JobView>,
     /// The jobs of the last 7 days that do not wait or run. The last one that ended comes first.
     pub finished: Arc<Vec<JobView>>,
-    /// The builds that run outside the queue.
+    /// The builds and the other heavy commands that run outside the queue.
     pub outside: Vec<Outside>,
     /// The use of the computer in the last 30 minutes, from old to new. It starts with the first
     /// measurement.
@@ -124,9 +130,15 @@ pub struct Step {
     pub since: f64,
 }
 
+/// A command outside the queue that can slow down the active job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outside {
     pub pid: i32,
+    /// A short text, for example "cargo test".
+    pub command: String,
+    /// The cores that it used, as a mean value over the last `HEAVY_SPAN` seconds. `None` for a
+    /// build that gives a warning in any case.
+    pub cores: Option<f64>,
     pub folder: String,
     pub thread: Option<Thread>,
 }
@@ -157,6 +169,8 @@ impl Dashboard {
             gap: (Vec::new(), Instant::now()),
             computer: ComputerMeter::new(),
             meters: Vec::new(),
+            heavy: HeavyMeter::default(),
+            began: Instant::now(),
             snapshot: Snapshot::default(),
         }
     }
@@ -341,7 +355,7 @@ impl Dashboard {
         }
     }
 
-    /// Measures the use of the computer, what the active jobs use, their steps, and the builds
+    /// Measures the use of the computer, what the active jobs use, their steps, and the heavy work
     /// outside the queue. No file tells about a change of these, so call it every few seconds.
     pub fn measure(&mut self) {
         // This can wait for a moment, so it comes before the time.
@@ -356,6 +370,7 @@ impl Dashboard {
         self.snapshot.computer.retain(is_good);
 
         self.measure_active(now);
+        self.measure_heavy();
         // If "ps" fails, the old values stay.
         if let Ok(processes) = sys::processes() {
             self.use_processes(&processes);
@@ -411,6 +426,20 @@ impl Dashboard {
         }
     }
 
+    fn measure_heavy(&mut self) {
+        let with_queue = self.snapshot.active.iter().filter(|job| job.has_queue);
+        let jobs = with_queue.map(|active| &active.job);
+        let jobs = jobs.chain(&self.snapshot.waiting);
+        let queues = jobs.filter_map(|job| job.pid).collect();
+        let members = self.meters.iter().flat_map(|active| active.meter.pids());
+        let members = members.collect();
+        let now = self.began.elapsed().as_secs_f64();
+        let cores = crate::cores::all();
+        let (tasks, usage) = (sys::tasks(), sys::task_use);
+        self.heavy
+            .measure(now, tasks, usage, &queues, &members, cores);
+    }
+
     fn use_processes(&mut self, processes: &[Process]) {
         let active = &self.snapshot.active;
         let with_queue = active.iter().filter(|active| active.has_queue);
@@ -424,24 +453,73 @@ impl Dashboard {
             .iter()
             .zip(&self.active_folders)
             .filter(|(active, folder)| !active.has_queue && !folder.is_empty())
-            .map(|(_, folder)| folder)
+            .map(|(_, folder)| folder.clone())
             .collect();
-        self.snapshot.outside = processes
+        let is_of_orphan = |folder: &str| {
+            let folder = Path::new(folder);
+            orphan_folders
+                .iter()
+                .any(|orphan| folder.starts_with(orphan))
+        };
+        let mut outside = Vec::new();
+        let mut listed = HashSet::new();
+        for process in processes {
+            if !is_build(&process.command) || members.contains(&process.pid) {
+                continue;
+            }
+            let group = self.heavy.group_of(process.pid);
+            listed.extend(group);
+            let places = self.places(process, group, processes);
+            if !is_of_orphan(&places.folder) {
+                outside.push(self.outside(process, None, &places));
+            }
+        }
+
+        let commands: HashMap<_, _> = processes
             .iter()
-            .filter(|process| is_build(&process.command) && !members.contains(&process.pid))
-            .filter_map(|process| {
-                let Places { folder, session } = self.lookup.places(process.pid, &process.command);
-                let is_of_orphan = |orphan: &&String| Path::new(&folder).starts_with(orphan);
-                if orphan_folders.iter().any(is_of_orphan) {
-                    return None;
-                }
-                Some(Outside {
-                    pid: process.pid,
-                    folder: self.lookup.short(&folder),
-                    thread: self.lookup.thread("", &session, LIVE),
-                })
-            })
+            .map(|process| (process.pid, process))
             .collect();
+        let is_shell = |pid| {
+            let process = commands.get(&pid);
+            process.is_some_and(|process| is_shell(&process.command))
+        };
+        for heavy in self.heavy.heavy(heavy::limit(crate::cores::all())) {
+            if listed.contains(&heavy.group) {
+                continue;
+            }
+            let main = self.heavy.main_process(heavy.group, is_shell);
+            // It can be gone since the measurement.
+            let Some(process) = main.and_then(|pid| commands.get(&pid)) else {
+                continue;
+            };
+            let places = self.places(process, Some(heavy.group), processes);
+            if self.lookup.is_work_folder(&places.folder) && !is_of_orphan(&places.folder) {
+                outside.push(self.outside(process, Some(heavy.cores), &places));
+            }
+        }
+        self.snapshot.outside = outside;
+    }
+
+    /// The folder and the session of a command. In a pipe, only the shell that started the command
+    /// has the output file with the session. This shell is the first process of the group.
+    fn places(&mut self, process: &Process, group: Option<i32>, all: &[Process]) -> Places {
+        let mut places = self.lookup.places(process.pid, &process.command);
+        if places.session.is_empty()
+            && let Some(first) = all.iter().find(|first| Some(first.pid) == group)
+        {
+            places.session = self.lookup.places(first.pid, &first.command).session;
+        }
+        places
+    }
+
+    fn outside(&mut self, process: &Process, cores: Option<f64>, places: &Places) -> Outside {
+        Outside {
+            pid: process.pid,
+            command: short_command(&process.command),
+            cores,
+            folder: self.lookup.short(&places.folder),
+            thread: self.lookup.thread("", &places.session, LIVE),
+        }
     }
 }
 
@@ -477,10 +555,14 @@ impl Snapshot {
 }
 
 impl Outside {
-    /// The thread of the build, or else its folder.
+    /// The folder of the command, and its thread if it is known.
     pub fn place(&self) -> String {
         match &self.thread {
-            Some(_) => job::thread_text(self.thread.as_ref()),
+            Some(_) => format!(
+                "{} · {}",
+                self.folder,
+                job::thread_text(self.thread.as_ref())
+            ),
             None => self.folder.clone(),
         }
     }
@@ -552,15 +634,45 @@ fn family(processes: &[Process], root: i32) -> HashSet<i32> {
     found
 }
 
-/// Tells if a command is a build that must run in the queue.
+/// Tells if a command is a build that must run in the queue. It gives a warning at once, also if it
+/// does not use many cores yet.
 fn is_build(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or_default();
-    program.rsplit('/').next() == Some("xcodebuild")
+    program(command) == "xcodebuild"
+}
+
+fn is_shell(command: &str) -> bool {
+    // A login shell has "-" before its name.
+    let name = program(command).trim_start_matches('-');
+    ["sh", "bash", "zsh", "dash", "fish", "ksh"].contains(&name)
+}
+
+/// The name of the program, without its folder.
+fn program(command: &str) -> &str {
+    file_name(command.split_whitespace().next().unwrap_or_default())
+}
+
+/// The program and its first argument if that is not an option, for example "cargo test" or
+/// "python3 render.py".
+fn short_command(command: &str) -> String {
+    let program = program(command);
+    let argument = command.split_whitespace().nth(1).map(file_name);
+    match argument.filter(|argument| !argument.is_empty() && !argument.starts_with('-')) {
+        Some(argument) => format!(
+            "{program} {}",
+            argument.chars().take(40).collect::<String>()
+        ),
+        None => program.to_string(),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::{Task, TaskUse};
     use serde_json::{Value, json};
     use std::{
         fs::File,
@@ -823,6 +935,8 @@ mod tests {
         let snapshot = test.dashboard.snapshot();
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
         assert_eq!(outside, [20]);
+        let build = &snapshot.outside[0];
+        assert_eq!((build.command.as_str(), build.cores), ("xcodebuild", None));
 
         // The queue process was killed, but the command still runs. The log has no event for it.
         let [active, _lock] = files;
@@ -851,6 +965,94 @@ mod tests {
         for mut build in builds {
             build.kill().unwrap();
             build.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn heavy_work_outside_the_queue_gives_a_warning() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        let home = test.dir.path().canonicalize().unwrap().join("home");
+        let session = "53d607ca-4485-4ca3-9306-19574d1310de";
+        let output = home.join(format!("claude-501/-a/{session}/tasks"));
+        let project = home.join(".claude/projects/a");
+        for folder in [&output, &project, &home.join("work")] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let title = r#"{"type":"ai-title","aiTitle":"Tests"}"#;
+        fs::write(project.join(format!("{session}.jsonl")), title).unwrap();
+        // The shell of an agent has the output file, but the command in its pipe does not.
+        let file = File::create(output.join("a.output")).unwrap();
+        let start = |folder: PathBuf, output: process::Stdio| {
+            let mut command = Command::new("sleep");
+            command.arg("60").current_dir(folder).stdout(output);
+            // The error output of the tests can be a file of a real session.
+            command.stderr(process::Stdio::null());
+            command.spawn().unwrap()
+        };
+        let mut started = [
+            start(home.join("work"), file.into()),
+            start(home.join("work"), process::Stdio::null()),
+            // An app does not run in a folder of a project.
+            start(home.clone(), process::Stdio::null()),
+        ];
+        let [shell, cargo, app] = started.each_ref().map(|child| child.id() as i32);
+        let tasks = [(shell, 1, shell), (cargo, shell, shell), (app, 1, app)];
+        let cpu = 30.0 * crate::cores::all() as f64;
+        for time in [0.0, 30.0] {
+            let tasks = tasks.map(|(pid, parent, group)| Task {
+                pid,
+                parent,
+                group,
+                started: 0,
+                simulator: None,
+            });
+            let usage = |pid| {
+                Some(TaskUse {
+                    cpu: if pid == shell { 0.0 } else { cpu * time / 30.0 },
+                    ..TaskUse::default()
+                })
+            };
+            let (queues, members) = Default::default();
+            let heavy = &mut test.dashboard.heavy;
+            heavy.measure(
+                time,
+                tasks.into(),
+                usage,
+                &queues,
+                &members,
+                crate::cores::all(),
+            );
+        }
+        let processes = [
+            process(shell, 1, "/bin/zsh -c cargo test | tail"),
+            process(cargo, shell, "/a/bin/cargo test --workspace"),
+            process(app, 1, "/Applications/Browser.app/Contents/MacOS/Browser"),
+        ];
+        test.dashboard.use_processes(&processes);
+        for child in &mut started {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let [work] = &test.dashboard.snapshot().outside[..] else {
+            panic!("{:?}", test.dashboard.snapshot().outside);
+        };
+        assert_eq!((work.pid, work.command.as_str()), (cargo, "cargo test"));
+        assert_eq!(work.cores, Some(cpu / 30.0));
+        assert_eq!(work.place(), "~/work · Tests (Claude Code)");
+    }
+
+    #[test]
+    fn a_short_command_has_no_options_and_no_folders() {
+        let cases = [
+            ("/a/bin/cargo test --workspace", "cargo test"),
+            ("python3 /a/render.py 1", "python3 render.py"),
+            ("perl -e work", "perl"),
+            ("make", "make"),
+            ("", ""),
+        ];
+        for (command, short) in cases {
+            assert_eq!(short_command(command), short);
         }
     }
 

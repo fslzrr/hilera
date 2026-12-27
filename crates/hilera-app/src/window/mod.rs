@@ -24,7 +24,7 @@ use gpui::{
     ListState, Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hilera_core::{
-    dashboard::{JobView, Outside, Snapshot, duration},
+    dashboard::{HEAVY_SPAN, JobView, Outside, Snapshot, duration},
     now,
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -182,7 +182,7 @@ impl Render for MainWindow {
             .children(
                 log_error.map(|error| warning(format!("Cannot read the log: {error}"), theme)),
             )
-            .children(snapshot.outside.iter().map(|build| outside(build, theme)))
+            .children(snapshot.outside.iter().map(|work| outside(work, theme)))
             .child(
                 div()
                     .flex()
@@ -234,11 +234,14 @@ fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
     div().text_color(theme.soft).child(text)
 }
 
-fn outside(build: &Outside, theme: Theme) -> Div {
-    let place = build.place();
+fn outside(work: &Outside, theme: Theme) -> Div {
+    let place = work.place();
+    let action = work.cores.map_or("runs now".into(), |cores| {
+        format!("used {cores:.1} cores in the last {HEAVY_SPAN:.0} seconds")
+    });
     let text = format!(
-        "Outside the queue: xcodebuild (process {}) runs at the same time. {place}",
-        build.pid
+        "Outside the queue: {} (process {}) {action}. {place}",
+        work.command, work.pid
     );
     warning(text, theme)
 }
