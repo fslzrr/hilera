@@ -3,6 +3,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process,
+    time::SystemTime,
 };
 
 use serde_json::{Value, json};
@@ -174,6 +175,12 @@ impl Queue {
         // After "kill -9" of the queue, the file stays. Its command then still holds the lock.
         let lock = File::open(self.paths.dir.join(place.lock_file())).ok()?;
         is_locked(&lock).then_some(active)
+    }
+
+    /// When a file in the folder last appeared, disappeared or got a new name. A lock does not change
+    /// this time.
+    pub(crate) fn last_change(&self) -> Option<SystemTime> {
+        fs::metadata(&self.paths.dir).ok()?.modified().ok()
     }
 
     /// The tickets in order. This deletes the tickets of jobs that are gone.
