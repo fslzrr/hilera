@@ -137,7 +137,7 @@ fn now() -> f64 {
     now.as_secs_f64()
 }
 
-/// A waiting job looks every 0.5 seconds if it can start. After this time, it had its chance.
+/// A waiting job looks at least every 0.5 seconds if it can start. After this time, it had its chance.
 fn some_polls() {
     sleep(Duration::from_millis(1500));
 }
@@ -207,6 +207,32 @@ fn jobs_run_in_order_and_low_jobs_run_last() {
         "normal1\nnormal2\nlow1\nlow2\n"
     );
     assert_eq!(queue.status(), "active: nothing\n");
+}
+
+#[test]
+fn the_next_job_starts_immediately_after_the_end_of_a_job() {
+    let queue = Queue::new();
+    let blocker = queue.start_blocker();
+    let jobs: Vec<_> = (0..15).map(|_| queue.start(&["next", "true"])).collect();
+    until("all jobs wait", || {
+        queue.status().matches("waiting").count() == jobs.len()
+    });
+    fs::write(queue.path("go"), "").unwrap();
+    for job in jobs.into_iter().chain([blocker]) {
+        assert_eq!(code(job), Some(0));
+    }
+    let events = queue.events();
+    let times = |kind: &str| -> Vec<f64> {
+        let events = events.iter().filter(|event| event["event"] == kind);
+        events.map(|event| event["t"].as_f64().unwrap()).collect()
+    };
+    let (starts, ends) = (times("started"), times("ended"));
+    let mut gaps: Vec<_> = starts[1..].iter().zip(&ends).map(|(s, e)| s - e).collect();
+    gaps.sort_by(f64::total_cmp);
+    assert_eq!(gaps.len(), 15);
+    assert!(gaps[0] >= 0.0, "two jobs ran at the same time: {gaps:?}");
+    // Other tests can slow down some of the jobs, so only the median counts.
+    assert!(gaps[7] < 0.15, "{gaps:?}");
 }
 
 #[test]

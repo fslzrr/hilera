@@ -21,8 +21,12 @@ use crate::{
     usage::Measurement,
 };
 
-/// How often a waiting job looks if it is the next one.
+/// How often a waiting job looks if it is the next one, also if no file of the queue changed. After
+/// "kill -9" of a queue process, the end of its command changes no file.
 const POLL: Duration = Duration::from_millis(500);
+/// How often a waiting job looks if the files of the queue changed. This reads only the time of the
+/// folder, so it is much cheaper than a full look.
+const GLANCE: Duration = Duration::from_millis(50);
 /// How often a waiting job tells the user that it waits.
 const REMIND: Duration = Duration::from_secs(60);
 /// After a stop, the time that a command has to end. After that, its child processes get the same
@@ -195,7 +199,14 @@ impl Job {
         // place. No short job can start there in the meantime, and no job of an older version.
         let mut has_main = false;
         let mut told: Option<Instant> = None;
+        let mut last_change = None;
         loop {
+            // This comes before the look, so that no change during the look gets lost.
+            let change = queue.last_change();
+            // The end of a job removes its file a moment before it unlocks the place, and the unlock
+            // changes no file. After each change, there is therefore a second look.
+            let is_settled = change == last_change;
+            last_change = change;
             let tickets = queue.tickets()?;
             let is_first = tickets.first().is_some_and(|first| first == id);
             if is_first && !has_main && try_lock(&main)? {
@@ -237,8 +248,14 @@ impl Job {
                 );
                 told = Some(Instant::now());
             }
-            if !matches!(signals.recv_timeout(POLL), Err(RecvTimeoutError::Timeout)) {
-                return Ok(None);
+            let looked = Instant::now();
+            loop {
+                if !matches!(signals.recv_timeout(GLANCE), Err(RecvTimeoutError::Timeout)) {
+                    return Ok(None);
+                }
+                if !is_settled || looked.elapsed() >= POLL || queue.last_change() != change {
+                    break;
+                }
             }
         }
     }
