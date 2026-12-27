@@ -30,12 +30,18 @@ pub fn limit(cores: usize) -> f64 {
 /// shells do the work themselves or with very short commands.
 const REAL_PART: f64 = 0.25;
 
+/// How long a process counts as a caller after the last measurement that saw its job, in seconds. A
+/// script can start jobs that end between two measurements.
+const CALLER: f64 = 60.0;
+
 /// Measures all processes of this user. Keep this value and call `measure` every few seconds.
 #[derive(Default)]
 pub struct HeavyMeter {
     /// The time of the last measurement, in seconds.
     last: Option<f64>,
-    /// The start of the newest process until now, in the unit of `Task::started`.
+    /// The start of the newest process until now, in the unit of `Task::started`. On macOS, if the
+    /// clock goes back, the first sample of each new process does not count until the clock is at
+    /// this time again.
     newest: u64,
     processes: HashMap<i32, Seen>,
     /// The CPU time that each process group used between two measurements, from old to new.
@@ -47,10 +53,10 @@ struct Seen {
     task: Task,
     own: f64,
     received: Received,
-    /// It started a job of the queue, or a process below it did. When a job ends, the system adds
-    /// its CPU time to these processes, so the time of their child processes that ended does not
-    /// count.
-    is_caller: bool,
+    /// Until this time, it is a caller: it started a job of the queue, or a process below it did.
+    /// When a job ends, the system adds its CPU time to its callers. So the time of the child
+    /// processes that ended does not count for a caller.
+    caller_until: f64,
     /// The CPU time of about the last `SPAN` seconds. Older time counts less.
     recent: f64,
 }
@@ -109,11 +115,17 @@ impl HeavyMeter {
             .collect();
         // The system adds the time of a process that ended to its parent. This time is not new.
         let mut gone: HashMap<i32, f64> = HashMap::new();
+        // The part of it that the group used lately. Without it, the next command of a shell would
+        // get the blame for the last one.
+        let mut gone_recent: HashMap<i32, f64> = HashMap::new();
         for seen in old.values() {
             if running.get(&seen.task.pid) != Some(&seen.task.started)
                 && let Some(heir) = heir(seen, &old, &running)
             {
                 *gone.entry(heir).or_default() += seen.cpu();
+                if old[&heir].task.group == seen.task.group {
+                    *gone_recent.entry(heir).or_default() += seen.recent;
+                }
             }
         }
 
@@ -125,8 +137,12 @@ impl HeavyMeter {
             let mut received = known.map_or(Received::default(), |known| known.received);
             received.update(used.ended, gone);
             let own = used.cpu;
-            let is_caller =
-                callers.contains(&task.pid) || known.is_some_and(|known| known.is_caller);
+            let caller_until = if callers.contains(&task.pid) {
+                now + CALLER
+            } else {
+                known.map_or(0.0, |known| known.caller_until)
+            };
+            let is_caller = now < caller_until;
             let new = match known {
                 Some(known) if is_caller => own - known.own,
                 Some(known) => own + received.time() - known.cpu() - gone,
@@ -141,12 +157,13 @@ impl HeavyMeter {
                 new.max(0.0)
             };
             *groups.entry(task.group).or_default() += new;
-            let recent = known.map_or(0.0, |known| known.recent);
+            let recent = known.map_or(0.0, |known| known.recent)
+                + gone_recent.get(&task.pid).copied().unwrap_or(0.0);
             let seen = Seen {
                 task,
                 own,
                 received,
-                is_caller,
+                caller_until,
                 recent: recent * (-seconds / SPAN).exp() + new,
             };
             self.processes.insert(seen.task.pid, seen);
@@ -410,11 +427,45 @@ mod tests {
                 (queue + 1, queue, queue + 1, 8.0, 0.0),
             ];
             measure(&mut meter, 5.0 * f64::from(n), &rows, &[queue], &[]);
-            assert_eq!(heavy(&meter), [], "{n}");
+            // The limit is very low, because one wrong sample is only a small part of the mean.
+            assert_eq!(meter.heavy(0.1), [], "{n}");
             ended += 40.0;
         }
-        measure(&mut meter, 60.0, &[(5, 1, 5, 0.0, 9999.0)], &[], &[]);
-        assert_eq!(heavy(&meter), []);
+        // No measurement sees the next jobs.
+        for n in 12..20 {
+            let rows = [(5, 1, 5, 0.0, ended), (6, 5, 6, 0.0, ended)];
+            measure(&mut meter, 5.0 * f64::from(n), &rows, &[], &[]);
+            assert_eq!(meter.heavy(0.1), [], "{n}");
+            ended += 40.0;
+        }
+    }
+
+    #[test]
+    fn short_commands_of_a_script_count_again_some_time_after_its_job() {
+        let mut meter = HeavyMeter::default();
+        let job = [(6, 1, 6, 0.0, 0.0), (7, 6, 6, 0.0, 0.0)];
+        measure(&mut meter, 0.0, &job, &[7], &[]);
+        for n in 1..=20 {
+            // 8 cores, but each process ends between two measurements.
+            let rows = [(6, 1, 6, 0.0, 40.0 * f64::from(n))];
+            measure(&mut meter, 5.0 * f64::from(n), &rows, &[], &[]);
+        }
+        assert_eq!(heavy(&meter), [(6, 8.0)]);
+    }
+
+    #[test]
+    fn a_new_command_does_not_get_the_blame_for_the_last_one() {
+        let mut meter = HeavyMeter::default();
+        // The shell 10 runs a build, and then a server that waits.
+        let build = |cpu: f64| [(10, 1, 10, 0.0, 0.0), (11, 10, 10, cpu, 0.0)];
+        measure(&mut meter, 0.0, &build(0.0), &[], &[]);
+        measure(&mut meter, 25.0, &build(200.0), &[], &[]);
+        let main = |meter: &HeavyMeter| meter.main_process(10, |pid| pid == 10);
+        assert_eq!(main(&meter), Some(11));
+        let server = [(10, 1, 10, 0.0, 200.0), (12, 10, 10, 0.1, 0.0)];
+        measure(&mut meter, 30.0, &server, &[], &[]);
+        assert_eq!(heavy(&meter).len(), 1);
+        assert_eq!(main(&meter), Some(10));
     }
 
     #[test]
@@ -436,7 +487,7 @@ mod tests {
             &[],
             &[],
         );
-        assert_eq!(heavy(&meter), []);
+        assert_eq!(meter.heavy(0.1), []);
     }
 
     #[test]
