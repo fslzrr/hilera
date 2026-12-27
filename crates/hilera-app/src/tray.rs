@@ -199,6 +199,7 @@ mod tests {
         let active = active.into_iter().enumerate().map(|(n, job)| Active {
             job,
             is_beside: n > 0,
+            is_short: n > 0,
             has_queue: true,
             usage: None,
             steps: Vec::new(),

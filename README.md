@@ -1,13 +1,13 @@
 # hilera
 
-`hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. One job runs at a time, and one short job can run beside it if the computer has room. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
+`hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. Usually one job runs, and a second job can run beside it if the computer has room. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
 
 ## Use
 
 ```sh
 hilera "<ticket and purpose>" <command> [arguments]
 hilera --low "<job>" <command>   # goes after the normal jobs
-hilera --short "<job>" <command>      # can run beside the active job
+hilera --short "<job>" <command>      # has simpler rules to run beside the active job
 hilera --exclusive "<job>" <command>  # runs alone, for example to measure time
 hilera status                    # shows the active jobs and the waiting jobs
 hilera cancel "<job>"            # stops a waiting or active job
@@ -16,32 +16,39 @@ hilera dashboard                 # opens a window that shows the queue
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
 
+## Two jobs at the same time
+
+A job does not wait for the active job if the computer has room for both. Two jobs at most run at the same time. A job starts beside the active job if all of these are true:
+
+- The active job runs for 10 seconds or more, because the start of a build uses few cores.
+- 25% of the CPU cores or more were free for the last 2 seconds.
+- The memory pressure is normal, and 2 GB of memory or more are available. If one of the last 5 runs of the same job used more than 2 GB, that much must be available.
+- The two jobs run in different folders, and no folder contains the other one. Two jobs in one folder can change the same files. This rule does not apply to a short job.
+
+The first job in the queue that fits starts. It can pass a job that does not fit, but it does not pass an exclusive job or a job that waited 20 minutes. If the first of the two jobs ends, the other one counts as the active job, and the same rules apply to the next job. The queue measures only before a start. If a job needs more cores or memory later, both jobs continue and can become slower.
+
+A replay of 482 real jobs compared this rule with the rule before it, which let only short jobs run beside the active job. It assumed that each job runs 25% slower while two jobs run. The total wait fell from 4.0 to 1.3 hours, and the run times grew by 0.2 hours. The replay knew only the mean CPU use of each job, so the real gain can be smaller.
+
 ## Short and exclusive jobs
 
-A short job does not wait for a long job if the computer has room for both. One short job at most runs beside the active job. The queue knows in two ways that a job is short:
+A short job starts before the longer jobs that wait for room, and it can pass every waiting job. The queue knows in two ways that a job is short:
 
 - From earlier runs: at least 2 of the last 5 runs of the same job passed, and none of these 5 runs took more than 60 seconds. A failed or canceled run that took longer counts too.
 - From the option `--short`. The queue ignores this option if the last run of the same job took more than 2 minutes. The job then shows a message.
 
 Two jobs are the same if they run in the same folder and have the same command, or the same name and the same script file. For a general tool such as `cargo`, the name is not enough. The queue uses only the jobs in the log.
 
-A short job starts beside the active job if all of these are true:
+If more than one short job waits, they start in the order of the queue. A short job in the second place does not delay the next job in its first 2 minutes: when the active job ends, the next job starts without a measurement, also if the short job still runs. A short job can still make the other job slower. The queue does not compare the folders of a short job, so do not use `--short` for a job that changes files that the active job uses.
 
-- The active job runs for 10 seconds or more, because the start of a build uses few cores.
-- 25% of the CPU cores or more were free for the last 2 seconds.
-- The memory pressure is normal, and 2 GB of memory or more are available. If an earlier run of the short job used more than 2 GB, that much must be available.
+The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes when the active job ends, the next job starts only if the computer has room, if the short job ends, or if the short job ran for 20 minutes. Its run time counts for the next estimate.
 
-If more than one short job waits, they start in the order of the queue. A short job does not delay the next long job in its first 2 minutes: when the active job ends, the next job starts, also if the short job still runs. A short job can still make the other job slower. The queue does not look at the folders, so do not use `--short` for a job that changes files that the active job uses.
-
-The queue never stops a short job that takes longer than expected. But if it already ran for 2 minutes when the active job ends, the next job waits until the short job ends or until it ran for 20 minutes. Its run time counts for the next estimate.
-
-An exclusive job always runs alone. It waits until all active jobs end, and no other job starts while it runs. While it waits for a long job, short jobs can still start beside that job. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
+An exclusive job always runs alone. It waits until all active jobs end, and no other job starts while it runs. While it waits, a short job can still start beside the active job, but a longer job behind the exclusive job cannot. `hilera status` shows the job in the main place first. If that job ends and the exclusive job is the first one in the queue, no other job starts before the exclusive one. If you use `--exclusive` and `--short` together, `--exclusive` wins. The option does not stop builds outside the queue. In a command of another job, `--exclusive` has no effect if that job is not exclusive. The queue then shows a message.
 
 To change the rule for the jobs of one shell or script, set `HILERA_BESIDE`:
 
 - `auto`: the rule above. This is the default.
-- `always`: a short job does not measure the computer before it starts.
-- `never`: a job never starts beside another one. A short job of another caller can still start beside it.
+- `always`: a job does not measure the computer before it starts beside another one. It can pass jobs that must measure. The rule for the folders stays.
+- `never`: a job never starts beside another one. A job of another caller can still start beside it.
 
 ## Cores of a job
 
@@ -50,14 +57,15 @@ The queue tells each job how many CPU cores it can use. The variable `HILERA_COR
 | Job | Cores |
 | --- | --- |
 | A short job that starts beside the active job | a quarter, rounded up |
+| A longer job that starts beside the active job | half, rounded up |
 | An exclusive job | all |
 | Any other job, also with `--short` or `--low` | all without a fifth, which is rounded down |
 
-For example, a normal job gets 8 of 10 cores, and a short job beside another one gets 3. A quarter is also the part of the cores that must be free before a short job starts beside another one.
+For example, a normal job gets 8 of 10 cores, a short job beside another one gets 3, and a longer job beside another one gets 5. A quarter is also the part of the cores that must be free before a job starts beside another one. A longer job gets more than that, because it can still run when the other job ends.
 
 The fifth is for your apps. It helps them only if the command uses the number. On a computer with fewer than 5 cores, the fifth is 0, so a normal job gets all cores. The limit made a build of hilera about 15% longer (median of 5 pairs of builds, on a computer that was not quiet). An exclusive job can measure time, so it gets all cores.
 
-A job gets the number only once, when it starts. The number does not change if another job starts or ends later. A long job therefore does not get fewer cores for a short job: a short job usually ends soon, but a lower number would slow down the long job until its end. While both jobs run, they can together ask for more cores than the computer has.
+A job gets the number only once, when it starts. The number does not change if another job starts or ends later. The active job therefore does not get fewer cores for a second job: the second job can end soon, but a lower number would slow down the active job until its end. While both jobs run, they can together ask for more cores than the computer has.
 
 A job can take longer with fewer cores. If a run takes more than 60 seconds, the queue no longer knows from the earlier runs that the job is short.
 
@@ -147,7 +155,7 @@ On Linux, some desktops do not show the icon, for example GNOME without an exten
 
 The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active jobs, and looks for heavy work outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
 
-If a job ran beside another one, its bar in the charts is on top of the lower half of the other bar. The expected starts do not include that a short job can start earlier.
+If a job ran beside another one, its bar in the charts is on top of the lower half of the other bar. The expected starts do not include that a job can start earlier beside another one.
 
 The text above the chart describes the last measurement of the computer:
 
@@ -171,7 +179,7 @@ cp target/release/hilera hilera.new
 mv hilera.new hilera
 ```
 
-The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. They cannot show or cancel a job that runs beside another one, and they never start one. A pull of the repository does not update `hilera`.
+The `mv` command replaces the program in one step. Jobs that run or wait continue with the old version. The same is true for the app, so quit it and open it again. Processes of an older version still work with the new version. Very old versions cannot show or cancel a job that runs beside another one, and they never start one. Versions that let only short jobs run beside another one can start a job beside a longer job in the second place without a measurement and also in the same folder. A longer job of the new version can pass an exclusive job that already waits with such a version. If the first waiting job has such a version, it can keep new jobs from starting beside a longer job in the second place, for 20 minutes at most. A pull of the repository does not update `hilera`.
 
 On macOS, run this command one time to make `Hilera.app`:
 
@@ -203,7 +211,7 @@ The queue runs the waiting jobs in this order:
 2. Other normal jobs, in the order in which they came.
 3. Other low jobs, in the order in which they came.
 
-A wait can still be longer than 20 minutes. A job never interrupts an active job, and other jobs that waited 20 minutes can be before it. `status` and the window show the waiting jobs in this order. A short job that starts beside the active job does not wait for the jobs before it.
+A wait can still be longer than 20 minutes. A job never interrupts an active job, and other jobs that waited 20 minutes can be before it. `status` and the window show the waiting jobs in this order. A job that starts beside the active job does not always wait for the jobs before it. "Two jobs at the same time" has the rules.
 
 The expected run time of a job does not change the order. A replay of 430 real jobs, with run times estimated from earlier runs, compared three orders. "Short jobs first" includes the limit of 20 minutes:
 
@@ -223,9 +231,10 @@ More details of the queue:
 - Before a job waits, the queue makes sure that its command exists and can run. If not, the job fails immediately with exit code 127, and the event log does not get an entry. A command that an earlier job creates must therefore exist before you add the job. The queue does not read scripts: if the interpreter in the `#!` line is missing, the job fails only after the wait.
 - If a command still runs 60 seconds after a stop signal, the queue ends it by force. If the system refuses this, for example because the command became root, the queue tries again when the system accepts signals for the command. Child processes that still run after the command ends get 60 more seconds.
 - `cancel` cannot be the name of a job, unless an option such as `--low` comes before it.
+- A waiting job looks every 0.05 seconds if a file of the queue changed, so the next job usually starts less than 0.1 seconds after the end of a job. It also looks at the whole queue every 0.5 seconds, because the end of a command after `kill -9` of its queue process changes no file.
 - A waiting job holds a file lock on its ticket. A ticket of a killed job cannot block the queue.
 - A stop signal at the start of a job does not get lost.
-- After `kill -9` of an active queue process, its command and the child processes keep the place of the job until they end. The next job for that place waits. The rules for a short job that takes too long also apply to such a command. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. For a job that ran beside another one, the file is `beside-lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
+- After `kill -9` of an active queue process, its command and the child processes keep the place of the job until they end. The next job for that place waits. The rules for a second job also apply to such a command: the next job starts beside a long one only if the computer has room, and beside a short one in the second place also without a measurement in its first 2 minutes and after 20 minutes. To find these processes, use `lsof ~/Library/"Application Support"/hilera/queue/lock`. For a job that ran beside another one, the file is `beside-lock`. After a normal end, a background process of the command does not block the queue. A command that closes the files it inherits, for example `sudo`, does not keep the lock.
 - The exit code is 2 if the arguments are wrong, and 127 if a nested command cannot start.
 
 The code that differs per operating system is in `crates/hilera-core/src/sys`.
@@ -272,7 +281,7 @@ A test draws the window with sample facts. To see the picture on macOS, set `HIL
 
 On Linux, the data folder is `~/.local/state/hilera`. If `$XDG_STATE_HOME` is set, it replaces `~/.local/state`.
 
-If you change `HILERA_DIR` while jobs run, two long jobs can run at the same time. Each user has a separate queue. The variable `HOME` selects the queue. If a script or `sudo` changes `HOME`, its jobs use another queue.
+If you change `HILERA_DIR` while jobs run, the jobs in the two folders do not know each other. Each user has a separate queue. The variable `HOME` selects the queue. If a script or `sudo` changes `HOME`, its jobs use another queue.
 
 An agent in a sandbox needs permission to write to `~/Library/Application Support/hilera`. Without it, the job fails immediately with the message "cannot write to" and the folder. On 2026-12-19, all agents that used this queue ran without a sandbox.
 

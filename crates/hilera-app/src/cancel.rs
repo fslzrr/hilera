@@ -369,6 +369,7 @@ mod tests {
         let active = Active {
             job: job.clone(),
             is_beside: false,
+            is_short: false,
             has_queue: true,
             usage: None,
             steps: Vec::new(),

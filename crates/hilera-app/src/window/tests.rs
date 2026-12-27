@@ -121,6 +121,7 @@ fn sample() -> Snapshot {
             Active {
                 job: active,
                 is_beside: false,
+                is_short: false,
                 has_queue: true,
                 usage: Some(Usage {
                     cpu: 431.0,
@@ -136,6 +137,7 @@ fn sample() -> Snapshot {
             Active {
                 job: short,
                 is_beside: true,
+                is_short: true,
                 has_queue: true,
                 usage: None,
                 steps: Vec::new(),
