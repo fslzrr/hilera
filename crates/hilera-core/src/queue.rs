@@ -1,17 +1,21 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
 };
 
-use crate::{Paths, events::now, reason, sys};
+use serde_json::{Value, json};
+
+use crate::{Paths, beside::FREE_MEMORY, events::now, reason, sys};
 
 /// A job that waited this long goes to the front, in seconds. Without this limit, a low job can wait
 /// as long as new normal jobs come.
 const MAX_WAIT: f64 = 20.0 * 60.0;
 /// The start of the name of a file that marks the ticket of a short job.
 const MARK: &str = "short-";
+/// The start of the name of a file with the facts about a waiting job.
+const FACTS: &str = "facts-";
 
 /// The folder that all `hilera` processes share.
 ///
@@ -20,11 +24,14 @@ const MARK: &str = "short-";
 ///   Its process holds a file lock on it, and the system releases that lock when the process ends.
 /// - `short-<ticket>` marks the ticket of a short job, which can run beside the active job. It is not
 ///   in the ticket, because older versions read the whole ticket as the name of the job.
+/// - `facts-<ticket>` has the facts that decide if the job can run beside another one.
 /// - `lock` is held while a job runs in the main place.
 /// - `active` describes the job in the main place. Its process holds a file lock on it, as on a
 ///   ticket.
-/// - `beside-lock` and `beside-active` are the same for the place of a short job. Older versions do
-///   not know these files, and use only the main place.
+/// - `beside-lock` and `beside-active` are the same for the second place. The oldest versions do not
+///   know these files, and use only the main place.
+/// - `active-facts` and `beside-active-facts` have the facts about the active jobs. They are not in the
+///   other files for the same reason as above.
 ///
 /// An exclusive job holds both locks, so nothing can run beside it, also no job of an older version.
 pub struct Queue {
@@ -35,7 +42,7 @@ pub struct Queue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
     Main,
-    /// Only for short jobs, and they start here only while a job runs in the main place.
+    /// A job starts here only while another one runs in the main place. It stays here if that job ends.
     Beside,
 }
 
@@ -69,6 +76,32 @@ pub(crate) struct ActiveJob {
     /// The start, in seconds since 1970.
     pub since: f64,
     pub name: String,
+    /// The queue expects that it ends soon.
+    pub is_short: bool,
+    /// Empty if a job of an older version did not tell it.
+    pub folder: String,
+}
+
+/// What other jobs must know about a job, to decide if two jobs can run at the same time.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Facts {
+    /// It can run beside another job.
+    pub beside: bool,
+    pub short: bool,
+    pub exclusive: bool,
+    /// The available memory that it needs to start beside another job, in bytes.
+    pub memory: u64,
+    pub folder: String,
+}
+
+impl Facts {
+    fn to_json(&self, pid: u32) -> String {
+        json!({
+            "pid": pid, "beside": self.beside, "short": self.short, "exclusive": self.exclusive,
+            "memory": self.memory, "folder": self.folder,
+        })
+        .to_string()
+    }
 }
 
 /// The ticket of this process. It disappears when this value is dropped.
@@ -76,6 +109,7 @@ pub(crate) struct Ticket {
     pub id: String,
     path: PathBuf,
     mark: PathBuf,
+    facts: PathBuf,
     _lock: File,
 }
 
@@ -83,6 +117,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(&self.mark);
+        let _ = fs::remove_file(&self.facts);
     }
 }
 
@@ -119,12 +154,20 @@ impl Queue {
         file.read_to_end(&mut bytes).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         let mut parts = text.trim_end_matches('\n').splitn(3, '\t');
+        let pid = parts.next()?.parse().ok()?;
+        // The file of an earlier job can still be there after a job of an older version starts.
+        let facts = self.facts(&facts_file(place)).filter(|(of, _)| *of == pid);
         let active = ActiveJob {
             place,
-            pid: parts.next()?.parse().ok()?,
+            pid,
             is_alive: is_locked(&file),
             since: parts.next()?.parse().ok()?,
             name: parts.next()?.to_string(),
+            // Older versions run only short jobs in the second place.
+            is_short: facts
+                .as_ref()
+                .map_or(place == Place::Beside, |(_, facts)| facts.short),
+            folder: facts.map_or_else(String::new, |(_, facts)| facts.folder),
         };
         // After "kill -9" of the queue, the file stays. Its command then still holds the lock.
         let lock = File::open(self.paths.dir.join(place.lock_file())).ok()?;
@@ -143,7 +186,7 @@ impl Queue {
                 continue;
             };
             let path = self.paths.dir.join(&id);
-            if let Some(ticket) = id.strip_prefix(MARK) {
+            if let Some(ticket) = id.strip_prefix(MARK).or_else(|| id.strip_prefix(FACTS)) {
                 // A killed job can leave its mark. A new job writes the mark before its ticket, so a
                 // missing ticket is not enough.
                 let is_old = ticket_pid(ticket).is_some_and(|pid| !sys::process_exists(pid));
@@ -168,14 +211,52 @@ impl Queue {
         Ok(tickets)
     }
 
-    /// The first of these tickets that can run beside the active job.
-    pub(crate) fn first_short<'a>(&self, tickets: &'a [String]) -> Option<&'a String> {
-        let is_short = |id: &&String| self.paths.dir.join(format!("{MARK}{id}")).exists();
-        tickets.iter().find(is_short)
+    /// The first of these tickets that can start beside a job in this folder, with this available
+    /// memory. `None` if no job can.
+    pub(crate) fn first_beside<'a>(
+        &self,
+        tickets: &'a [String],
+        folder: &str,
+        available: u64,
+    ) -> Option<&'a String> {
+        let jobs: Vec<_> = tickets
+            .iter()
+            .map(|id| (id, self.ticket_facts(id)))
+            .collect();
+        first_beside(&jobs, folder, available, now())
     }
 
-    /// `is_short` tells if the job can run beside the active job.
-    pub(crate) fn add_ticket(&self, name: &str, low: bool, is_short: bool) -> io::Result<Ticket> {
+    fn ticket_facts(&self, id: &str) -> Facts {
+        // An older version has only the mark.
+        let short = self.paths.dir.join(format!("{MARK}{id}")).exists();
+        let facts = self.facts(&format!("{FACTS}{id}"));
+        facts.map_or_else(
+            || Facts {
+                beside: short,
+                short,
+                exclusive: false,
+                memory: FREE_MEMORY,
+                folder: String::new(),
+            },
+            |(_, facts)| facts,
+        )
+    }
+
+    /// The facts in this file and the number of the process that wrote them.
+    fn facts(&self, file: &str) -> Option<(i32, Facts)> {
+        let bytes = fs::read(self.paths.dir.join(file)).ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        let facts = Facts {
+            beside: value["beside"].as_bool()?,
+            short: value["short"].as_bool()?,
+            exclusive: value["exclusive"].as_bool()?,
+            memory: value["memory"].as_u64()?,
+            folder: value["folder"].as_str()?.to_string(),
+        };
+        Some((value["pid"].as_i64()?.try_into().ok()?, facts))
+    }
+
+    pub(crate) fn add_ticket(&self, name: &str, low: bool, facts: &Facts) -> io::Result<Ticket> {
         let pid = process::id();
         let id = format!("{}-{:017.6}-{pid}", u8::from(low), now());
         let path = self.paths.dir.join(&id);
@@ -190,13 +271,15 @@ impl Queue {
         writeln!(file, "{name}")?;
         let ticket = Ticket {
             mark: self.paths.dir.join(format!("{MARK}{id}")),
+            facts: self.paths.dir.join(format!("{FACTS}{id}")),
             id,
             path,
             _lock: file,
         };
-        if is_short {
+        if facts.short {
             File::create(&ticket.mark)?;
         }
+        fs::write(&ticket.facts, facts.to_json(pid))?;
         fs::rename(draft, &ticket.path)?;
         Ok(ticket)
     }
@@ -211,8 +294,9 @@ impl Queue {
     }
 
     /// Describes the active job in this place. The result holds the lock on the file.
-    pub(crate) fn set_active(&self, place: Place, name: &str) -> io::Result<File> {
+    pub(crate) fn set_active(&self, place: Place, name: &str, facts: &Facts) -> io::Result<File> {
         let pid = process::id();
+        fs::write(self.paths.dir.join(facts_file(place)), facts.to_json(pid))?;
         let file = place.active_file();
         let draft = self.paths.dir.join(format!("{file}-{pid}"));
         let path = self.paths.dir.join(file);
@@ -225,6 +309,7 @@ impl Queue {
 
     pub(crate) fn clear_active(&self, place: Place) {
         let _ = fs::remove_file(self.paths.dir.join(place.active_file()));
+        let _ = fs::remove_file(self.paths.dir.join(facts_file(place)));
     }
 
     /// The text of a file in the folder, without the line end. For a ticket, this is the job name.
@@ -234,6 +319,41 @@ impl Queue {
             .trim_end_matches('\n')
             .to_string()
     }
+}
+
+fn facts_file(place: Place) -> String {
+    format!("{}-facts", place.active_file())
+}
+
+/// Short jobs come first, because they end soon. A longer job can pass a job that does not fit, but
+/// not an exclusive job and no job that waited `MAX_WAIT`. Without this rule, such a job could wait
+/// forever.
+fn first_beside<'a>(
+    jobs: &[(&'a String, Facts)],
+    folder: &str,
+    available: u64,
+    now: f64,
+) -> Option<&'a String> {
+    let fits = |facts: &Facts| facts.beside && facts.memory <= available;
+    if let Some((id, _)) = jobs.iter().find(|(_, facts)| facts.short && fits(facts)) {
+        return Some(id);
+    }
+    for (id, facts) in jobs {
+        if !facts.short && fits(facts) && !share_files(folder, &facts.folder) {
+            return Some(id);
+        }
+        let is_late = ticket_start(id).is_some_and(|(_, time)| now - time >= MAX_WAIT);
+        if facts.exclusive || is_late {
+            return None;
+        }
+    }
+    None
+}
+
+/// Tells if one folder is the other one or contains it. Two jobs there can change the same files. An
+/// empty text is an unknown folder, so the answer is then true.
+fn share_files(a: &str, b: &str) -> bool {
+    Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
 }
 
 /// Puts the tickets in the order in which the jobs run:
@@ -313,6 +433,86 @@ mod tests {
         );
     }
 
+    fn facts(folder: &str) -> Facts {
+        Facts {
+            beside: true,
+            short: false,
+            exclusive: false,
+            memory: 2,
+            folder: folder.into(),
+        }
+    }
+
+    /// The place in the queue of the job that can start beside a job in "/a". Each wait is in seconds.
+    fn first(jobs: &[(f64, Facts)], available: u64) -> Option<usize> {
+        const NOW: f64 = 1_800_000_000.0;
+        let ids: Vec<_> = jobs
+            .iter()
+            .map(|(wait, _)| format!("0-{:017.6}-7", NOW - wait))
+            .collect();
+        let jobs: Vec<_> = ids
+            .iter()
+            .zip(jobs.iter().map(|job| job.1.clone()))
+            .collect();
+        let first = first_beside(&jobs, "/a", available, NOW)?;
+        ids.iter().position(|id| id == first)
+    }
+
+    #[test]
+    fn a_job_that_fits_passes_the_jobs_that_do_not_fit() {
+        let big = Facts {
+            memory: 9,
+            ..facts("/b")
+        };
+        let never = Facts {
+            beside: false,
+            ..facts("/b")
+        };
+        let jobs = [
+            (9.0, big),
+            (8.0, never),
+            (7.0, facts("/a")),
+            (6.0, facts("/c")),
+            (5.0, facts("/d")),
+        ];
+        assert_eq!(first(&jobs, 2), Some(3));
+        assert_eq!(first(&jobs, 9), Some(0));
+        assert_eq!(first(&jobs, 1), None);
+    }
+
+    #[test]
+    fn only_a_short_job_passes_an_exclusive_job_and_a_job_that_waited_20_minutes() {
+        let exclusive = Facts {
+            beside: false,
+            exclusive: true,
+            ..facts("/b")
+        };
+        let short = Facts {
+            short: true,
+            ..facts("/a")
+        };
+        for (wait, before) in [(9.0, exclusive), (1200.0, facts("/a"))] {
+            let mut jobs = vec![(wait, before), (5.0, facts("/c"))];
+            assert_eq!(first(&jobs, 2), None);
+            jobs.push((1.0, short.clone()));
+            assert_eq!(first(&jobs, 2), Some(2));
+        }
+        assert_eq!(first(&[(1200.0, facts("/b"))], 2), Some(0));
+        assert_eq!(
+            first(&[(1199.0, facts("/a")), (5.0, facts("/c"))], 2),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_folder_shares_its_files_with_the_folders_in_it() {
+        assert!(share_files("/a", "/a"));
+        assert!(share_files("/a", "/a/b"));
+        assert!(share_files("/a/b", "/a"));
+        assert!(share_files("", "/a"), "nobody knows the folder");
+        assert!(!share_files("/a", "/ab"));
+    }
+
     #[test]
     fn only_tickets_have_a_process_number() {
         assert_eq!(ticket_pid("0-1797733603.952373-92960"), Some(92960));
@@ -325,6 +525,8 @@ mod tests {
             "beside-active",
             "beside-active-7",
             "short-0-1797733603.952373-92960",
+            "facts-0-1797733603.952373-92960",
+            "active-facts",
             "new-7",
             "events.jsonl",
             "2-1-7",

@@ -3,7 +3,7 @@
 
 use std::{env, ffi::OsStr, thread};
 
-use crate::{Job, beside::FREE_CORES, queue::Place, say};
+use crate::{beside::FREE_CORES, queue::Facts, say};
 
 /// The number of cores for a job. A script can read it.
 const CORES: &str = "HILERA_CORES";
@@ -29,35 +29,41 @@ fn parse(value: &OsStr) -> Option<usize> {
     value.to_str()?.parse().ok().filter(|cores| *cores > 0)
 }
 
-/// The variables for the command of this job, which starts in this place. `chosen` is the number of the
-/// caller.
+/// The variables for the command of this job. `is_beside` tells if it starts beside another job, and
+/// `chosen` is the number of the caller.
 pub(crate) fn variables(
-    job: &Job,
-    place: Place,
+    job: &Facts,
+    is_beside: bool,
     chosen: Option<usize>,
 ) -> Vec<(&'static str, String)> {
     // Cargo uses the same number. On Linux, it includes the limits for this process.
     let all = thread::available_parallelism().map_or(1, usize::from);
-    let cores = chosen.unwrap_or_else(|| share(job, place, all));
+    let cores = chosen.unwrap_or_else(|| share(job, is_beside, all));
     let has_cargo = env::var_os(CARGO).is_some();
     choose(cores, all, chosen.is_some(), has_cargo)
 }
 
-/// How many of `all` cores this job can use in this place.
+/// How many of `all` cores this job can use.
 ///
-/// The command gets the number only once, at its start. A job in the main place leaves a fifth of the
+/// The command gets the number only once, at its start. A job that starts alone leaves a fifth of the
 /// cores to the apps of the user. An exclusive job gets all cores, because it can measure time. The
-/// number does not get lower for a short job that runs beside it now or later. The short job ends
-/// soon, but a lower number would slow down the long job until its end. A short job gets the cores
-/// that must be free before it starts.
+/// number does not get lower for a job that runs beside it later. That job can end soon, but a lower
+/// number would slow down this job until its end.
+///
+/// A short job beside another one gets the cores that must be free before it starts. A longer job gets
+/// half of all cores: it can still run when the other job ends, and a quarter would then slow it down.
 ///
 /// A lower priority is not a good way to help the apps. macOS ignores "nice", and its class
 /// "utility" makes a build much slower.
-fn share(job: &Job, place: Place, all: usize) -> usize {
-    match place {
-        Place::Main if job.exclusive => all,
-        Place::Main => all - all / 5,
-        Place::Beside => (all as f64 * FREE_CORES).ceil() as usize,
+fn share(job: &Facts, is_beside: bool, all: usize) -> usize {
+    if job.exclusive {
+        all
+    } else if !is_beside {
+        all - all / 5
+    } else if job.short {
+        (all as f64 * FREE_CORES).ceil() as usize
+    } else {
+        all.div_ceil(2)
     }
 }
 
@@ -84,30 +90,27 @@ mod tests {
 
     #[test]
     fn a_job_leaves_cores_to_the_apps_unless_it_is_exclusive() {
-        let job = |exclusive| Job {
-            name: "job".into(),
-            low: false,
-            short: false,
+        let job = |exclusive: bool, short| Facts {
+            beside: !exclusive,
+            short,
             exclusive,
-            program: "true".into(),
-            args: Vec::new(),
+            memory: 0,
+            folder: String::new(),
         };
-        for (all, main, beside) in [
-            (1, 1, 1),
-            (2, 2, 1),
-            (4, 4, 1),
-            (5, 4, 2),
-            (8, 7, 2),
-            (10, 8, 3),
-            (16, 13, 4),
+        for (all, alone, short, long) in [
+            (1, 1, 1, 1),
+            (2, 2, 1, 1),
+            (4, 4, 1, 2),
+            (5, 4, 2, 3),
+            (8, 7, 2, 4),
+            (10, 8, 3, 5),
+            (16, 13, 4, 8),
         ] {
-            assert_eq!(share(&job(true), Place::Main, all), all);
-            assert_eq!(share(&job(false), Place::Main, all), main, "{all} cores");
-            assert_eq!(
-                share(&job(false), Place::Beside, all),
-                beside,
-                "{all} cores"
-            );
+            assert_eq!(share(&job(true, false), false, all), all);
+            assert_eq!(share(&job(false, false), false, all), alone, "{all} cores");
+            assert_eq!(share(&job(false, true), false, all), alone, "{all} cores");
+            assert_eq!(share(&job(false, true), true, all), short, "{all} cores");
+            assert_eq!(share(&job(false, false), true, all), long, "{all} cores");
         }
     }
 

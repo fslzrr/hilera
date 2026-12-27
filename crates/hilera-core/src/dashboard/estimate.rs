@@ -64,18 +64,21 @@ pub struct Schedule {
     pub free: Option<f64>,
 }
 
-/// This does not know which short jobs will run beside other ones. They start earlier, so the real
-/// times are usually earlier too.
+/// This does not know which jobs will run beside other ones. They start earlier, so the real times are
+/// usually earlier too.
 pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Schedule {
     let mut next = Some(0.0);
-    // When the job that runs beside the main place is over.
-    let mut beside: f64 = 0.0;
+    // When the job in the second place is over.
+    let mut beside = Some(0.0);
+    let mut is_short = true;
     let mut beside_ran = 0.0;
     for active in active {
         let left = |time: f64| (time - (now - active.job.started.unwrap_or(now))).max(0.0);
         if active.is_beside {
             beside_ran = now - active.job.started.unwrap_or(now);
-            beside = left(active.job.expected.unwrap_or(SHORT.as_secs_f64()));
+            is_short = active.is_short;
+            let usual = is_short.then(|| SHORT.as_secs_f64());
+            beside = active.job.expected.or(usual).map(left);
         } else {
             next = active.job.expected.map(left);
         }
@@ -83,12 +86,14 @@ pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Sche
     let starts = waiting
         .iter()
         .map(|job| {
-            if job.exclusive {
-                next = next.map(|next| next.max(beside));
-            } else {
-                // A short job that takes too long holds up the next job for some time.
-                next = next.map(|next| next.max(beside.min(next + hold(beside_ran + next))));
-            }
+            next = next.zip(beside).map(|(next, beside)| {
+                if job.exclusive || !is_short {
+                    next.max(beside)
+                } else {
+                    // A short job that takes too long holds up the next job for some time.
+                    next.max(beside.min(next + hold(beside_ran + next)))
+                }
+            });
             let start = next;
             next = next.zip(job.expected).map(|(start, time)| start + time);
             start
@@ -96,7 +101,7 @@ pub(super) fn schedule(active: &[Active], waiting: &[JobView], now: f64) -> Sche
         .collect();
     Schedule {
         starts,
-        free: next.map(|next| next.max(beside)),
+        free: next.zip(beside).map(|(next, beside)| next.max(beside)),
     }
 }
 
@@ -181,6 +186,7 @@ mod tests {
         Active {
             job,
             is_beside,
+            is_short: is_beside,
             has_queue: true,
             usage: None,
             steps: Vec::new(),
@@ -198,6 +204,18 @@ mod tests {
         let plan = schedule(&[short], &waiting, 100.0);
         assert_eq!(plan.starts, [Some(0.0), Some(50.0)]);
         assert_eq!(plan.free, Some(60.0));
+    }
+
+    #[test]
+    fn the_next_start_is_safe_after_the_end_of_a_long_job_in_the_second_place() {
+        let waiting = [job(None, Some(10.0))];
+        let start = |expected| {
+            let mut long = active(job(Some(100.0), expected), true);
+            long.is_short = false;
+            schedule(&[long], &waiting, 100.0).starts[0]
+        };
+        assert_eq!(start(Some(600.0)), Some(600.0));
+        assert_eq!(start(None), None);
     }
 
     #[test]

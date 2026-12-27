@@ -15,7 +15,7 @@ use crate::{
     Queue, Used,
     beside::{self, Room},
     cores, events,
-    queue::{ActiveJob, Place},
+    queue::{ActiveJob, Facts, Place},
     reason, say,
     sys::{self, Group},
     usage::Measurement,
@@ -45,7 +45,7 @@ const STOPPED: u8 = 128 + 15;
 pub struct Job {
     pub name: String,
     pub low: bool,
-    /// The caller says that the job is short, so it can run beside the active job.
+    /// The caller says that the job is short, so it has simpler rules to run beside the active job.
     pub short: bool,
     /// No other job runs beside it. This wins over `short`.
     pub exclusive: bool,
@@ -92,27 +92,35 @@ impl Job {
         // The user sees a message about a wrong value before the wait.
         let cores = cores::chosen();
         let room = beside::room_for(self, &folder, &queue.paths);
-        let ticket = queue.add_ticket(&self.name, self.low, room.is_some())?;
-        let mut record = Record::queued(queue, self, &folder, room.is_some(), &ticket.id);
+        let facts = Facts {
+            beside: room.is_some(),
+            short: room.as_ref().is_some_and(|room| room.short),
+            exclusive: self.exclusive,
+            memory: room.as_ref().map_or(0, |room| room.memory),
+            folder: folder.to_string(),
+        };
+        let ticket = queue.add_ticket(&self.name, self.low, &facts)?;
+        let mut record = Record::queued(queue, self, &facts, &ticket.id);
         let queued = Instant::now();
         let Some(turn) = self.wait(queue, &ticket.id, room, &signals)? else {
             return Ok(STOPPED);
         };
 
         // Who cancels this job waits for the end of this lock.
-        let active = queue.set_active(turn.place, &self.name)?;
+        let active = queue.set_active(turn.place, &self.name, &facts)?;
         drop(ticket);
         say!(
             "\"{}\" starts after {} s{}",
             self.name,
             queued.elapsed().as_secs(),
-            match turn.place {
-                Place::Main => "",
-                Place::Beside => ", beside the active job",
+            if turn.is_beside {
+                ", beside the active job"
+            } else {
+                ""
             }
         );
         let started = Instant::now();
-        record.started(turn.place);
+        record.started(turn.is_beside);
         let held = if self.exclusive { HELD_ALONE } else { "1" };
         if let Some(second) = &turn.second {
             sys::keep_open(second)?;
@@ -122,7 +130,7 @@ impl Job {
         let mut command = self.command();
         command
             .env("HILERA_HELD", held)
-            .envs(cores::variables(self, turn.place, cores));
+            .envs(cores::variables(&facts, turn.is_beside, cores));
         let code = match sys::start(&mut command, &turn.lock) {
             Ok((mut child, mut group)) => {
                 let measurement = Measurement::start();
@@ -170,7 +178,7 @@ impl Job {
     }
 
     /// Returns the turn when this job has the locks that it needs, and `None` if a stop signal came
-    /// first. `room` is `None` for a job that cannot run beside another one.
+    /// first. `room` is `None` for a job that cannot start beside another one.
     fn wait(
         &self,
         queue: &Queue,
@@ -191,8 +199,8 @@ impl Job {
                 None
             }
         };
-        // This job can hold the main lock while it still waits for the end of a job in the other
-        // place. No short job can start there in the meantime, and no job of an older version.
+        // An exclusive job can hold the main lock while it still waits for the end of a job in the
+        // other place. No other job can start in the meantime.
         let mut has_main = false;
         let mut told: Option<Instant> = None;
         loop {
@@ -206,22 +214,28 @@ impl Job {
                 main.unlock()?;
                 has_main = false;
             }
-            let place = if has_main {
-                self.can_start(queue, beside.as_ref())?
-                    .then_some(Place::Main)
-            } else if let (Some(room), Some(beside)) = (&mut room, &beside) {
-                let is_next = queue.first_short(&tickets).is_some_and(|first| first == id);
-                (is_next && can_start_beside(queue, beside, room)?).then_some(Place::Beside)
-            } else {
-                None
-            };
-            if let Some(place) = place {
+            let mut start = None;
+            if has_main {
+                if self.can_start(queue, beside.as_ref())? {
+                    start = Some((Place::Main, false));
+                } else if !self.exclusive {
+                    // Another job can fit beside the active job, also if this one does not.
+                    main.unlock()?;
+                    has_main = false;
+                }
+            }
+            if let (None, Some(room), Some(beside)) = (start, &mut room, &beside) {
+                let place = place_beside(queue, id, &tickets, [&main, beside], room)?;
+                start = place.map(|place| (place, true));
+            }
+            if let Some((place, is_beside)) = start {
                 let (lock, second) = match (place, beside.take()) {
                     (Place::Beside, Some(beside)) => (beside, None),
                     (_, beside) => (main, beside.filter(|_| self.exclusive)),
                 };
                 let turn = Turn {
                     place,
+                    is_beside,
                     lock,
                     second,
                 };
@@ -243,8 +257,8 @@ impl Job {
         }
     }
 
-    /// Tells if this job can start in the main place, whose lock it has. An exclusive job also gets
-    /// the lock of the other place.
+    /// Tells if this job can start in the main place, whose lock it has, without a measurement of the
+    /// computer. An exclusive job also gets the lock of the other place.
     fn can_start(&self, queue: &Queue, beside: Option<&File>) -> io::Result<bool> {
         if let Some(beside) = beside.filter(|_| self.exclusive) {
             let is_alone = try_lock(beside)?;
@@ -253,9 +267,17 @@ impl Job {
             }
             return Ok(is_alone);
         }
-        // A short job that takes much longer than expected must not slow down the next job.
-        let short = queue.active_job(Place::Beside);
-        Ok(short.is_none_or(|short| beside::hold(events::now() - short.since) == 0.0))
+        if let Some(active) = queue.active_job(Place::Beside) {
+            return Ok(!needs_room(&active));
+        }
+        // A job that starts there now has the lock, but its file does not exist yet.
+        if let Some(beside) = beside {
+            if !try_lock(beside)? {
+                return Ok(false);
+            }
+            beside.unlock()?;
+        }
+        Ok(true)
     }
 }
 
@@ -265,31 +287,59 @@ pub const HELD_ALONE: &str = "exclusive";
 /// The place of a job that can start now, with its locks.
 struct Turn {
     place: Place,
+    /// The job starts beside another one after a check of the computer. This is also possible in the
+    /// main place, if the first job there ended before the second one.
+    is_beside: bool,
     lock: File,
     /// An exclusive job also holds the lock of the other place.
     second: Option<File>,
 }
 
-/// Tells if a short job can start beside the active job. It then has the lock for that place.
-fn can_start_beside(queue: &Queue, beside: &File, room: &mut Room) -> io::Result<bool> {
+/// Tells if the next job can start beside this job in the second place only if the computer has room.
+/// A short job usually ends soon, so the next job does not wait for it. This is not true for a short
+/// job that takes much longer than expected.
+fn needs_room(active: &ActiveJob) -> bool {
+    !active.is_short || beside::hold(events::now() - active.since) > 0.0
+}
+
+/// The free place beside the only active job, if the job with the ticket `id` can start there now. It
+/// then has the lock for that place. `locks` has the locks of the main and the second place.
+fn place_beside(
+    queue: &Queue,
+    id: &str,
+    tickets: &[String],
+    locks: [&File; 2],
+    room: &mut Room,
+) -> io::Result<Option<Place>> {
     // An exclusive job or the next job can hold the main lock without a job in the main place.
-    let active = queue.active_job(Place::Main);
-    let is_free = queue.active_job(Place::Beside).is_none();
-    let Some(active) = active.filter(|_| is_free) else {
-        room.forget();
-        return Ok(false);
+    let actives = Place::ALL.map(|place| queue.active_job(place));
+    let (active, place, lock) = match actives {
+        [Some(active), None] => (active, Place::Beside, locks[1]),
+        [None, Some(active)] if needs_room(&active) => (active, Place::Main, locks[0]),
+        _ => {
+            room.forget();
+            return Ok(None);
+        }
     };
-    if !room.is_free(active.since) || !try_lock(beside)? {
-        return Ok(false);
+    let Some(available) = room.measure(active.since) else {
+        return Ok(None);
+    };
+    let first = queue.first_beside(tickets, &active.folder, available);
+    if first.is_none_or(|first| first != id) || !try_lock(lock)? {
+        return Ok(None);
     }
     // The measurement took some time, so the active job can be over now. The main place is then
     // free for the first waiting job.
     let is_same = |now: ActiveJob| (now.pid, now.since) == (active.pid, active.since);
-    if queue.active_job(Place::Main).is_some_and(is_same) {
-        return Ok(true);
+    if queue.active_job(active.place).is_some_and(is_same) {
+        if place == Place::Main {
+            // After "kill -9", the file of the old job is still there.
+            queue.clear_active(place);
+        }
+        return Ok(Some(place));
     }
-    beside.unlock()?;
-    Ok(false)
+    lock.unlock()?;
+    Ok(None)
 }
 
 /// Returns false if another process has the lock.
@@ -407,15 +457,15 @@ struct Record<'a> {
 }
 
 impl<'a> Record<'a> {
-    fn queued(queue: &'a Queue, job: &Job, folder: &str, is_short: bool, id: &str) -> Self {
+    fn queued(queue: &'a Queue, job: &Job, facts: &Facts, id: &str) -> Self {
         let text = |value: OsString| value.to_string_lossy().into_owned();
         let var = |name| env::var_os(name).map(text).unwrap_or_default();
         let mut event = json!({
             "event": "queued", "id": id, "pid": process::id(), "name": job.name,
-            "low": u8::from(job.low), "cwd": folder, "command": job.words(),
+            "low": u8::from(job.low), "cwd": facts.folder, "command": job.words(),
             "thread": var("T3CODE_THREAD_ID"), "session": var("CLAUDE_CODE_SESSION_ID"),
         });
-        for (field, is_on) in [("short", is_short), ("exclusive", job.exclusive)] {
+        for (field, is_on) in [("short", facts.short), ("exclusive", facts.exclusive)] {
             if is_on {
                 event[field] = json!(1);
             }
@@ -428,9 +478,9 @@ impl<'a> Record<'a> {
         }
     }
 
-    fn started(&self, place: Place) {
+    fn started(&self, is_beside: bool) {
         let mut event = json!({"event": "started", "id": self.id});
-        if place == Place::Beside {
+        if is_beside {
             event["beside"] = json!(1);
         }
         events::write(&self.queue.paths.log, event);

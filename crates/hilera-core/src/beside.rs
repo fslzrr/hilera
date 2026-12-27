@@ -1,5 +1,5 @@
-//! Decides if a job can run beside the active job: the job must be short, and the computer must have
-//! room for it.
+//! Decides if a job can run beside the active job: the computer must have room for it. A short job has
+//! simpler rules than a longer one.
 
 use std::{
     env,
@@ -12,8 +12,8 @@ use crate::{
 
 /// A job with a longer run time than this is not short.
 pub(crate) const SHORT: Duration = Duration::from_secs(60);
-/// After this time, a short job takes much longer than expected. The queue never stops it, but it
-/// starts no other job beside it.
+/// After this time, a short job takes much longer than expected. The queue never stops it, but the
+/// next job then needs a computer with room, as beside a longer job.
 const OVERRUN: Duration = Duration::from_secs(2 * 60);
 /// After this time, other jobs start beside it again. Without this limit, a job that never ends would
 /// block the queue.
@@ -27,15 +27,15 @@ const LAST_RUNS: usize = 5;
 pub(crate) const FREE_CORES: f64 = 0.25;
 /// The available memory that a job needs at least, in bytes. If an earlier run used more, the job
 /// needs that.
-const FREE_MEMORY: u64 = 2_000_000_000;
+pub(crate) const FREE_MEMORY: u64 = 2_000_000_000;
 /// The active job must run for this time in seconds, because the first seconds of a build use few
 /// cores.
 const MIN_AGE: f64 = 10.0;
 /// The CPU use must be low for this time. A build has short pauses that are not free room.
 const SAMPLE: Duration = Duration::from_secs(2);
 
-/// How long the next job must still wait for a short job that already ran for `ran` seconds. It is 0
-/// if the next job can start beside it.
+/// How long the next job must still wait for a short job that already ran for `ran` seconds, if the
+/// computer has no room. It is 0 if the next job can start beside it without a measurement.
 pub(crate) fn hold(ran: f64) -> f64 {
     if ran < OVERRUN.as_secs_f64() {
         0.0
@@ -44,7 +44,7 @@ pub(crate) fn hold(ran: f64) -> f64 {
     }
 }
 
-/// Finds out if a job is short. `None` means that it is not, or that nobody knows it.
+/// Finds out what a job needs to start beside another one. `None` means that it never does that.
 pub(crate) fn room_for(job: &Job, folder: &str, paths: &Paths) -> Option<Room> {
     // An exclusive job runs alone, also if it is short.
     if job.exclusive {
@@ -64,20 +64,22 @@ pub(crate) fn room_for(job: &Job, folder: &str, paths: &Paths) -> Option<Room> {
     // If the log cannot be read, nobody knows the earlier runs.
     let _ = history.refresh();
     let runs = last_runs(history.jobs(), &job.name, folder, &job.words());
-    if job.short {
-        if let Some(time) = contradiction(&runs) {
-            say!(
-                "ignores --short, because the last run of this job took {} s",
-                time.as_secs()
-            );
-            return None;
-        }
-    } else if !is_short(&runs) {
-        return None;
+    let contradiction = contradiction(&runs).filter(|_| job.short);
+    if let Some(time) = contradiction {
+        say!(
+            "ignores --short, because the last run of this job took {} s",
+            time.as_secs()
+        );
     }
+    let short = if job.short {
+        contradiction.is_none()
+    } else {
+        is_short(&runs)
+    };
     let used = runs.iter().filter_map(|run| run.ended?.used);
     Some(Room {
         always,
+        short,
         memory: used
             .map(|used| used.peak_memory)
             .fold(FREE_MEMORY, u64::max),
@@ -133,37 +135,39 @@ fn contradiction(runs: &[&LoggedJob]) -> Option<Duration> {
     runs.last()?.run_time().filter(|time| *time > OVERRUN)
 }
 
-/// Measures if a short job can start now.
+/// Measures if a job can start now beside another one.
 pub(crate) struct Room {
     /// The user wants no measurement.
     always: bool,
+    /// The job is short, as far as the queue knows.
+    pub short: bool,
     /// The available memory that the job needs, in bytes.
-    memory: u64,
+    pub memory: u64,
     /// With the time of the last measurement.
     meter: Option<(ComputerMeter, Instant)>,
 }
 
 impl Room {
-    /// Tells if the computer has room for a job beside the active one, which started at `since`. Call
-    /// it often while the job can start. The first answers are false, because a measurement needs
-    /// some time.
-    pub fn is_free(&mut self, since: f64) -> bool {
+    /// The available memory in bytes, if enough cores are free for a job beside the active one, which
+    /// started at `since`. Call it often while the job can start. The first answers are `None`,
+    /// because a measurement needs some time.
+    pub fn measure(&mut self, since: f64) -> Option<u64> {
         if self.always {
-            return true;
+            return Some(u64::MAX);
         }
         if now() - since < MIN_AGE {
             self.forget();
-            return false;
+            return None;
         }
         let (meter, last) = self
             .meter
             .get_or_insert_with(|| (ComputerMeter::new(), Instant::now()));
         if last.elapsed() < SAMPLE {
-            return false;
+            return None;
         }
         let used = meter.measure();
         *last = Instant::now();
-        used.is_some_and(|used| has_room(&used, self.memory))
+        used.filter(has_room).map(|used| used.memory.available)
     }
 
     /// Call it while the job cannot start for another reason. The next measurement then does not
@@ -173,10 +177,8 @@ impl Room {
     }
 }
 
-fn has_room(used: &ComputerUse, memory: u64) -> bool {
-    used.free_cores() >= FREE_CORES * used.cores as f64
-        && used.memory.pressure == Pressure::Normal
-        && used.memory.available >= memory
+fn has_room(used: &ComputerUse) -> bool {
+    used.free_cores() >= FREE_CORES * used.cores as f64 && used.memory.pressure == Pressure::Normal
 }
 
 #[cfg(test)]
@@ -291,18 +293,17 @@ mod tests {
     fn a_measurement_needs_an_active_job_that_is_not_new() {
         let mut room = Room {
             always: false,
-            memory: u64::MAX,
+            short: true,
+            memory: FREE_MEMORY,
             meter: None,
         };
         let old = now() - MIN_AGE - 1.0;
-        assert!(!room.is_free(old));
+        assert_eq!(room.measure(old), None);
         assert!(room.meter.is_some(), "the measurement began");
-        std::thread::sleep(SAMPLE);
-        assert!(!room.is_free(old), "no computer has this much memory");
-        assert!(!room.is_free(now()));
+        assert_eq!(room.measure(now()), None);
         assert!(room.meter.is_none());
         room.always = true;
-        assert!(room.is_free(now()));
+        assert_eq!(room.measure(now()), Some(u64::MAX));
     }
 
     #[test]
@@ -316,22 +317,21 @@ mod tests {
     }
 
     #[test]
-    fn a_job_needs_free_cores_and_free_memory() {
-        let room = |busy_cores, pressure, available| {
+    fn a_job_needs_free_cores_and_a_normal_memory_pressure() {
+        let room = |busy_cores, pressure| {
             let memory = Memory {
                 pressure,
-                available,
+                available: 0,
             };
             let used = ComputerUse {
                 cores: 10,
                 busy_cores,
                 memory,
             };
-            has_room(&used, 3_000)
+            has_room(&used)
         };
-        assert!(room(7.5, Pressure::Normal, 3_000));
-        assert!(!room(7.6, Pressure::Normal, 3_000));
-        assert!(!room(7.5, Pressure::High, 3_000));
-        assert!(!room(7.5, Pressure::Normal, 2_999));
+        assert!(room(7.5, Pressure::Normal));
+        assert!(!room(7.6, Pressure::Normal));
+        assert!(!room(7.5, Pressure::High));
     }
 }

@@ -77,7 +77,7 @@ struct State {
 /// All facts at one moment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
-    /// Two jobs at most. A short job that runs beside another one comes last.
+    /// Two jobs at most. The job in the second place comes last.
     pub active: Vec<Active>,
     /// The waiting jobs in the order in which they run.
     pub waiting: Vec<JobView>,
@@ -96,8 +96,10 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Active {
     pub job: JobView,
-    /// It is a short job that started beside another one.
+    /// It started beside another job, in the second place.
     pub is_beside: bool,
+    /// The queue expects that it ends soon.
+    pub is_short: bool,
     /// False after "kill -9" of the queue process, while the command of the job still runs.
     pub has_queue: bool,
     /// `None` if `has_queue` is false or if nothing was measured yet.
@@ -253,6 +255,7 @@ impl Dashboard {
             Active {
                 job,
                 is_beside: file.place == Place::Beside,
+                is_short: file.is_short,
                 has_queue: file.is_alive,
                 usage: old.and_then(|old| old.usage).filter(|_| file.is_alive),
                 steps: old.map_or_else(Vec::new, |old| old.steps.clone()),
@@ -359,8 +362,9 @@ impl Dashboard {
         }
         for (active, folder) in self.snapshot.active.iter_mut().zip(&self.active_folders) {
             let since = active.job.started.unwrap_or(active.job.queued);
-            // Two jobs in the same folder would both show the steps of one of them.
-            active.steps = if active.is_beside {
+            // Two jobs in the same folder would both show the steps of one of them. Only a short job
+            // can run in the folder of another one.
+            active.steps = if active.is_beside && active.is_short {
                 Vec::new()
             } else {
                 steps(Path::new(folder), since)

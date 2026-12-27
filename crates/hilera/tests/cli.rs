@@ -82,6 +82,25 @@ impl Queue {
         self.start(&[options, &[name, "sh", "-c", script, name]].concat())
     }
 
+    /// The same as `start_named`, but the job runs in its own folder with this name. The files are
+    /// there too.
+    fn start_in_folder(&self, options: &[&str], name: &str) -> Child {
+        fs::create_dir_all(self.path(name)).unwrap();
+        let script = "echo $HILERA_CORES > cores; touch runs; until [ -e go ]; do sleep 0.05; done";
+        let args = [options, &[name, "sh", "-c", script]].concat();
+        let mut command = self.command(&args);
+        command.current_dir(self.path(name)).spawn().unwrap()
+    }
+
+    /// Ends a job of `start_in_folder` and returns its number of cores.
+    fn finish_in_folder(&self, name: &str, job: Child) -> usize {
+        self.until_file(&format!("{name}/runs"));
+        fs::write(self.path(name).join("go"), "").unwrap();
+        assert_eq!(code(job), Some(0), "{name}");
+        let cores = fs::read_to_string(self.path(name).join("cores")).unwrap();
+        cores.trim().parse().unwrap()
+    }
+
     fn runs(&self, name: &str) -> bool {
         self.path(&format!("{name}-runs")).exists()
     }
@@ -923,6 +942,108 @@ fn a_short_job_runs_beside_the_active_job() {
     let left = left.map(|file| file.unwrap().file_name().into_string().unwrap());
     let is_of_job = |name: &String| name.starts_with("short-0") || name.ends_with("active");
     assert_eq!(left.filter(is_of_job).count(), 0);
+}
+
+#[test]
+fn a_long_job_runs_beside_a_job_in_another_folder() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    // This job uses the files of the active job, but the next one can pass it.
+    let mut same = queue.command(&["same", "true"]);
+    let same = same.current_dir(queue.path("one")).spawn().unwrap();
+    until("it waits", || queue.status().contains("waiting 1: same"));
+    let two = queue.start_in_folder(&[], "two");
+    queue.until_file("two/runs");
+    let status = "active: one (0 min)\nactive: two (0 min)\nwaiting 1: same\n";
+    assert_eq!(queue.status(), status);
+    // Two jobs is the limit.
+    let three = queue.start_in_folder(&["--low"], "three");
+    some_polls();
+    assert_eq!(queue.status(), format!("{status}waiting 2: three\n"));
+
+    // The other job counts as the active job after the first one ends.
+    assert_eq!(queue.finish_in_folder("one", one), main_cores());
+    assert_eq!(code(same), Some(0));
+    queue.until_file("three/runs");
+    let status = "active: three (0 min)\nactive: two (0 min)\n";
+    assert_eq!(queue.status(), status);
+    let half = all_cores().div_ceil(2);
+    assert_eq!(queue.finish_in_folder("two", two), half);
+    assert_eq!(queue.finish_in_folder("three", three), half);
+    let events = queue.events();
+    let beside = events.iter().filter(|event| event["beside"] == 1).count();
+    assert_eq!(beside, 3);
+    let left = fs::read_dir(queue.0.path()).unwrap();
+    let mut left = left.map(|file| file.unwrap().file_name().into_string().unwrap());
+    assert!(!left.any(|name| name.contains("facts")));
+}
+
+#[test]
+fn the_next_job_needs_room_beside_a_long_job_in_the_second_place() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    let two = queue.start_in_folder(&[], "two");
+    queue.until_file("two/runs");
+    queue.finish_in_folder("one", one);
+    // The first job never starts beside another one, and the second one uses the same files.
+    let mut never = queue.command(&["never", "true"]);
+    let never = never.env("HILERA_BESIDE", "never").spawn().unwrap();
+    let mut same = queue.command(&["same", "true"]);
+    let same = same.current_dir(queue.path("two")).spawn().unwrap();
+    until("both wait", || queue.status().contains("waiting 2: "));
+    some_polls();
+    assert!(queue.status().contains("waiting 2: "));
+    queue.finish_in_folder("two", two);
+    assert_eq!(code(never), Some(0));
+    assert_eq!(code(same), Some(0));
+}
+
+#[test]
+fn a_long_job_does_not_pass_an_exclusive_job() {
+    let queue = Queue::new();
+    let one = queue.start_in_folder(&[], "one");
+    queue.until_file("one/runs");
+    let alone = queue.start_in_folder(&["--exclusive"], "alone");
+    until("it waits", || queue.status().contains("waiting 1: alone"));
+    let two = queue.start_in_folder(&[], "two");
+    some_polls();
+    assert!(!queue.path("two/runs").exists());
+    queue.finish_in_folder("one", one);
+    assert_eq!(queue.finish_in_folder("alone", alone), all_cores());
+    assert_eq!(queue.finish_in_folder("two", two), main_cores());
+}
+
+#[test]
+fn many_long_jobs_in_different_folders_run_two_at_a_time() {
+    let queue = Queue::new();
+    fs::create_dir(queue.path("run")).unwrap();
+    let script = r#"
+        mkdir ../run/$0-$$ || exit 9
+        for _ in 1 2 3; do
+            count=$(ls ../run | wc -l)
+            [ $count -le 2 ] || exit 8
+            [ $count -eq 1 ] || ! ls ../run | grep -q alone || exit 7
+            sleep 0.1
+        done
+        rmdir ../run/$0-$$"#;
+    let jobs: Vec<_> = (0..16)
+        .map(|n| {
+            let (kind, option) =
+                [("alone", "--exclusive"), ("long", "--low")][usize::from(n % 5 != 0)];
+            let folder = queue.path(&format!("folder-{n}"));
+            fs::create_dir(&folder).unwrap();
+            let mut command = queue.command(&[option, kind, "sh", "-c", script, kind]);
+            command.current_dir(folder).spawn().unwrap()
+        })
+        .collect();
+    for job in jobs {
+        let out = job.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    assert_eq!(queue.status(), "active: nothing\n");
+    assert!(queue.events().iter().any(|event| event["beside"] == 1));
 }
 
 #[test]
