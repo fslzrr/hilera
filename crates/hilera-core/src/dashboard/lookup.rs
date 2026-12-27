@@ -75,6 +75,20 @@ impl Lookup {
         }
     }
 
+    /// Tells if somebody works in this folder. Apps and services do not run in such a folder: their
+    /// folder is the main folder, the home folder, or a folder of the system or of their own data.
+    pub fn is_work_folder(&self, folder: &str) -> bool {
+        let folder = Path::new(folder);
+        let is_of_system = ["/System", "/Library", "/Applications", "/usr", "/var/lib"]
+            .iter()
+            .any(|system| folder.starts_with(system));
+        let library = self.home.join("Library");
+        folder.parent().is_some()
+            && folder != self.home
+            && !is_of_system
+            && !folder.starts_with(library)
+    }
+
     /// Finds the title of a T3 Code thread, or else of a Claude Code session.
     pub fn thread(&mut self, thread: &str, session: &str, max_age: Duration) -> Option<Thread> {
         if thread.is_empty() && session.is_empty() {
@@ -334,6 +348,18 @@ mod tests {
         let lookup = Lookup::new("/Users/a".into());
         assert_eq!(lookup.short("sh /Users/a/x /Users/a/y"), "sh ~/x ~/y");
         assert_eq!(Lookup::new("/".into()).short("/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn apps_and_services_do_not_run_in_a_work_folder() {
+        let lookup = Lookup::new("/Users/a".into());
+        for folder in ["/Users/a/app", "/private/tmp/render", "/Users/b"] {
+            assert!(lookup.is_work_folder(folder), "{folder}");
+        }
+        let containers = "/Users/a/Library/Containers/com.apple.photoanalysisd/Data";
+        for folder in ["", "/", "/Users/a", containers, "/System/Library/A.xpc"] {
+            assert!(!lookup.is_work_folder(folder), "{folder}");
+        }
     }
 
     #[test]

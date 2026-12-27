@@ -137,7 +137,7 @@ impl Member {
 /// starts another program in its own place. So this also adds up the last measurements of the child
 /// processes that ended. The value never falls.
 #[derive(Debug, Clone, Copy, Default)]
-struct Received {
+pub(crate) struct Received {
     /// The last value of the system.
     system: f64,
     /// The value at the last measurement, plus what the processes that ended since then had.
@@ -147,14 +147,14 @@ struct Received {
 }
 
 impl Received {
-    fn time(&self) -> f64 {
+    pub fn time(&self) -> f64 {
         self.earlier + self.system.max(self.seen)
     }
 
     /// Adds a new value of the system, and the time of the child processes that are gone since the
     /// last measurement. The system can give the parent their time later, so this must not count it
     /// again then.
-    fn update(&mut self, system: f64, gone: f64) {
+    pub fn update(&mut self, system: f64, gone: f64) {
         self.seen = self.seen.max(self.system) + gone;
         if system < self.system {
             self.earlier += self.seen;
@@ -182,6 +182,11 @@ impl Meter {
 
     pub fn measure(&mut self) {
         self.add(&sys::tasks(), sys::task_use, sys::arguments);
+    }
+
+    /// The processes of the job at the last measurement, with its simulators.
+    pub fn pids(&self) -> impl Iterator<Item = i32> {
+        self.members.keys().copied()
     }
 
     fn add(
@@ -305,7 +310,7 @@ impl Meter {
 }
 
 /// These processes and all processes below them. Each process comes after its parent.
-fn with_children<'a>(
+pub(crate) fn with_children<'a>(
     tasks: impl Iterator<Item = &'a Task>,
     below: &HashMap<i32, Vec<&'a Task>>,
 ) -> Vec<&'a Task> {
@@ -354,6 +359,7 @@ mod tests {
         let task = Task {
             pid,
             parent,
+            group: pid,
             started: START + pid as u64,
             simulator: None,
         };

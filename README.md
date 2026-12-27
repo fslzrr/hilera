@@ -120,7 +120,14 @@ On macOS, both commands use `Hilera.app` if it is in `~/Applications` or `/Appli
 
 On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
-The window shows the active jobs, the waiting jobs, the finished jobs of the last 7 days and the CPU use of the computer in the last 30 minutes. If a build with `xcodebuild` runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
+The window shows the active jobs, the waiting jobs, the finished jobs of the last 7 days and the CPU use of the computer in the last 30 minutes. If heavy work runs outside the queue, the window shows a warning. To see the thread, branch, folder and command of a job, click the job. Only active and waiting jobs show a branch.
+
+A warning about work outside the queue shows the command, its process number, its folder and its thread, if the thread is known. A command gives a warning in two cases:
+
+- It is `xcodebuild`. The warning comes at the next measurement.
+- It used 30% of the CPU cores or more, as the mean value of the last 30 seconds. This is 3 of 10 cores, and never less than 1.5 cores. A command that uses all cores gives a warning after about 10 to 15 seconds. The warning goes away at most 35 seconds after the work ends.
+
+A command counts together with the child processes in its process group. The jobs of the queue and all simulators give no warning. Apps and services, for example a browser, give no warning, because they do not run in the folder of a project. The window therefore also ignores heavy commands that you start directly in your home folder, below `~/Library` or in a folder of the system. It does not see processes of another user, for example of `sudo`.
 
 To copy the branch, the folder or the command of a job, click "Copy" beside it. The button then shows "Copied" for 2 seconds. The window shows your home folder as "~", but the copy has the full path. A copied command also has quotes where a shell needs them, so that you can paste it into a terminal. These buttons always accept a click, also when the list moves, because a wrong copy changes no job. On Linux, a copied text can be gone after you quit the app.
 
@@ -136,7 +143,7 @@ Some Linux desktops with Wayland, for example GNOME, do not draw a title bar for
 
 On Linux, some desktops do not show the icon, for example GNOME without an extension for tray icons. The app then quits when you close the window. If the panel with the icon or D-Bus stops while the window is closed, the app opens the window after 10 seconds.
 
-The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active jobs, and looks for builds outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
+The window shows a change of the queue immediately. Every 5 seconds, it measures the computer and the active jobs, and looks for heavy work outside the queue. The chart of the CPU use starts when the app starts. Each CPU use is the mean value since the last measurement. A finished job shows its CPU time and its highest memory. Jobs of older versions do not have these values.
 
 If a job ran beside another one, its bar in the charts is on top of the lower half of the other bar. The expected starts do not include that a short job can start earlier.
 

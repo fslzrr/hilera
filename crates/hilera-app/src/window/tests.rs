@@ -145,6 +145,8 @@ fn sample() -> Snapshot {
         finished: Arc::new(finished),
         outside: vec![Outside {
             pid: 4242,
+            command: "cargo test".into(),
+            cores: Some(7.9),
             folder: "~/Development/other".into(),
             thread: None,
         }],

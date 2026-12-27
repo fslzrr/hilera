@@ -29,6 +29,12 @@ fn parse(value: &OsStr) -> Option<usize> {
     value.to_str()?.parse().ok().filter(|cores| *cores > 0)
 }
 
+/// All cores that a job can have. Cargo uses the same number. On Linux, it includes the limits for
+/// this process.
+pub(crate) fn all() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
+}
+
 /// The variables for the command of this job, which starts in this place. `chosen` is the number of the
 /// caller.
 pub(crate) fn variables(
@@ -36,8 +42,7 @@ pub(crate) fn variables(
     place: Place,
     chosen: Option<usize>,
 ) -> Vec<(&'static str, String)> {
-    // Cargo uses the same number. On Linux, it includes the limits for this process.
-    let all = thread::available_parallelism().map_or(1, usize::from);
+    let all = all();
     let cores = chosen.unwrap_or_else(|| share(job, place, all));
     let has_cargo = env::var_os(CARGO).is_some();
     choose(cores, all, chosen.is_some(), has_cargo)

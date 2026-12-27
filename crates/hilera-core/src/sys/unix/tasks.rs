@@ -6,6 +6,8 @@
 pub struct Task {
     pub pid: i32,
     pub parent: i32,
+    /// The process group. A shell with job control makes one for each command.
+    pub group: i32,
     /// The start of the process. With `pid`, it is different for each process. On macOS, it is in
     /// microseconds since 1970. On Linux, it is in ticks since the start of the computer.
     pub started: u64,
@@ -78,6 +80,7 @@ mod macos {
         Some(Task {
             pid,
             parent: info.pbi_ppid as i32,
+            group: info.pbi_pgid as i32,
             started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
             simulator: is_simulator
                 .then(|| crate::usage::device_ids(&arguments(pid)?).next())
@@ -173,6 +176,7 @@ mod linux {
             Some(Task {
                 pid,
                 parent: stat.number(1)?,
+                group: stat.number(2)?,
                 started: stat.number(19)?,
                 simulator: None,
             })
@@ -248,6 +252,7 @@ mod tests {
         assert!((10_000..100_000_000).contains(&used.memory), "{used:?}");
         let task = tasks().into_iter().find(|task| task.pid == pid).unwrap();
         assert_eq!(task.parent, std::process::id() as i32);
+        assert_eq!(task.group, rustix::process::getpgrp().as_raw_pid());
         #[cfg(target_os = "macos")]
         assert_eq!(arguments(pid).unwrap(), format!("sh\n-c\n{work}\na word"));
         drop(shell.stdin.take());
