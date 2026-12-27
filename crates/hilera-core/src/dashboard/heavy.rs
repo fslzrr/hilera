@@ -20,16 +20,23 @@ pub const SPAN: f64 = 30.0;
 /// Measured on an M1 Pro with 10 cores, as the mean value over 30 seconds: a "cargo test" with its
 /// build used up to 5.5 cores and a render up to 6.9, but each app and each agent used less than
 /// 0.3. A normal job leaves a fifth of the cores to the apps, so a command above this limit takes
-/// cores from the job.
+/// cores from the job. On a small computer, one busy core is not enough, but most of all cores is.
 pub fn limit(cores: usize) -> f64 {
-    (cores as f64 * 0.3).max(1.5)
+    let cores = cores as f64;
+    (cores * 0.3).max(1.5).min(cores * 0.8)
 }
+
+/// If the processes that are not shells have less than this part of the CPU time of a group, the
+/// shells do the work themselves or with very short commands.
+const REAL_PART: f64 = 0.25;
 
 /// Measures all processes of this user. Keep this value and call `measure` every few seconds.
 #[derive(Default)]
 pub struct HeavyMeter {
     /// The time of the last measurement, in seconds.
     last: Option<f64>,
+    /// The start of the newest process until now, in the unit of `Task::started`.
+    newest: u64,
     processes: HashMap<i32, Seen>,
     /// The CPU time that each process group used between two measurements, from old to new.
     groups: HashMap<i32, VecDeque<Sample>>,
@@ -40,6 +47,12 @@ struct Seen {
     task: Task,
     own: f64,
     received: Received,
+    /// It started a job of the queue, or a process below it did. When a job ends, the system adds
+    /// its CPU time to these processes, so the time of their child processes that ended does not
+    /// count.
+    is_caller: bool,
+    /// The CPU time of about the last `SPAN` seconds. Older time counts less.
+    recent: f64,
 }
 
 impl Seen {
@@ -65,7 +78,8 @@ pub struct Heavy {
 
 impl HeavyMeter {
     /// `now` is a time in seconds that never goes back. `queues` has the queue processes of the
-    /// active jobs, and `members` has the processes of these jobs that are known already.
+    /// active and waiting jobs, and `members` has the processes of these jobs that are known
+    /// already. No command can use more than `cores`.
     pub fn measure(
         &mut self,
         now: f64,
@@ -73,11 +87,16 @@ impl HeavyMeter {
         usage: impl Fn(i32) -> Option<TaskUse>,
         queues: &HashSet<i32>,
         members: &HashSet<i32>,
+        cores: usize,
     ) {
         // This reads a parent before its child processes. If a child process ends in this moment,
         // its time can be missing in the parent, but it cannot be in both.
         tasks.sort_by_key(|task| task.started);
         let queued = queued(&tasks, queues, members);
+        let callers = callers(&tasks, queues);
+        let seconds = self.last.map_or(0.0, |last| now - last);
+        let newest = self.newest;
+        self.newest = tasks.last().map_or(newest, |task| task.started.max(newest));
         let used: Vec<_> = tasks
             .into_iter()
             .filter_map(|task| Some((usage(task.pid)?, task)))
@@ -105,17 +124,31 @@ impl HeavyMeter {
             let gone = gone.get(&task.pid).copied().unwrap_or(0.0);
             let mut received = known.map_or(Received::default(), |known| known.received);
             received.update(used.ended, gone);
-            let before = known.map_or(0.0, |known| known.cpu() + gone);
             let own = used.cpu;
+            let is_caller =
+                callers.contains(&task.pid) || known.is_some_and(|known| known.is_caller);
+            let new = match known {
+                Some(known) if is_caller => own - known.own,
+                Some(known) => own + received.time() - known.cpu() - gone,
+                // It ran before the first measurement, or a measurement missed it.
+                None if self.last.is_none() || task.started < newest => 0.0,
+                None if is_caller => own,
+                None => own + received.time(),
+            };
+            let new = if queued.contains(&task.pid) {
+                0.0
+            } else {
+                new.max(0.0)
+            };
+            *groups.entry(task.group).or_default() += new;
+            let recent = known.map_or(0.0, |known| known.recent);
             let seen = Seen {
                 task,
                 own,
                 received,
+                is_caller,
+                recent: recent * (-seconds / SPAN).exp() + new,
             };
-            let group = groups.entry(seen.task.group).or_default();
-            if !queued.contains(&seen.task.pid) {
-                *group += (seen.cpu() - before).max(0.0);
-            }
             self.processes.insert(seen.task.pid, seen);
         }
 
@@ -130,7 +163,8 @@ impl HeavyMeter {
             samples.push_back(Sample {
                 start,
                 end: now,
-                cpu,
+                // The system can give the time of a process late, all at once.
+                cpu: cpu.min(cores as f64 * (now - start)),
             });
         }
     }
@@ -157,7 +191,8 @@ impl HeavyMeter {
 
     /// The process that describes a group best. A shell often only starts the real command, so this
     /// is the first process below the shells. If there is more than one, for example in a pipe, it
-    /// is the one that used the most CPU time with its child processes.
+    /// is the one that used the most CPU time lately with its child processes. If the shells
+    /// themselves used almost all of the time, it is a shell.
     pub fn main_process(&self, group: i32, is_shell: impl Fn(i32) -> bool) -> Option<i32> {
         let mut totals: HashMap<i32, f64> = HashMap::new();
         let members = || {
@@ -175,14 +210,16 @@ impl HeavyMeter {
                     _ => break,
                 }
             }
-            *totals.entry(top.task.pid).or_default() += seen.cpu();
+            *totals.entry(top.task.pid).or_default() += seen.recent;
         }
-        let key = |(pid, cpu): &(i32, f64)| (!is_shell(*pid), *cpu, -pid);
-        let best = totals.into_iter().max_by(|a, b| {
-            let (a, b) = (key(a), key(b));
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
-        });
-        best.map(|(pid, _)| pid)
+        let all: f64 = totals.values().sum();
+        let best = |shells: bool| {
+            let totals = totals.iter().filter(|(pid, _)| is_shell(**pid) == shells);
+            totals.max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
+        };
+        let command = best(false).filter(|(_, cpu)| **cpu >= all * REAL_PART);
+        let best = command.or_else(|| best(true)).or_else(|| best(false));
+        best.map(|(pid, _)| *pid)
     }
 }
 
@@ -211,7 +248,24 @@ fn queued(tasks: &[Task], queues: &HashSet<i32>, members: &HashSet<i32>) -> Hash
     let simulated = with_children(simulators, &below);
     let in_group = tasks.iter().filter(|task| groups.contains(&task.group));
     let all = family.into_iter().chain(simulated).chain(in_group);
-    all.map(|task| task.pid).collect()
+    all.map(|task| task.pid)
+        .chain(queues.iter().copied())
+        .collect()
+}
+
+/// All processes above the queue processes, for example the shell and the agent that started a job.
+fn callers(tasks: &[Task], queues: &HashSet<i32>) -> HashSet<i32> {
+    let parents: HashMap<_, _> = tasks.iter().map(|task| (task.pid, task.parent)).collect();
+    let mut callers = HashSet::new();
+    for queue in queues {
+        let mut pid = queue;
+        while let Some(parent) = parents.get(pid)
+            && callers.insert(*parent)
+        {
+            pid = parent;
+        }
+    }
+    callers
 }
 
 /// The process that now has the CPU time of a process that ended: its parent, or the parent of its
@@ -254,7 +308,7 @@ mod tests {
             })
         };
         let set = |pids: &[i32]| pids.iter().copied().collect();
-        meter.measure(now, tasks.collect(), usage, &set(queues), &set(members));
+        meter.measure(now, tasks.collect(), usage, &set(queues), &set(members), 10);
     }
 
     fn heavy(meter: &HeavyMeter) -> Vec<(i32, f64)> {
@@ -283,9 +337,9 @@ mod tests {
     fn a_group_that_ended_is_not_heavy() {
         let mut meter = HeavyMeter::default();
         measure(&mut meter, 0.0, &[], &[], &[]);
-        measure(&mut meter, 5.0, &[(10, 1, 10, 200.0, 0.0)], &[], &[]);
+        measure(&mut meter, 30.0, &[(10, 1, 10, 200.0, 0.0)], &[], &[]);
         assert_eq!(heavy(&meter).len(), 1);
-        measure(&mut meter, 10.0, &[], &[], &[]);
+        measure(&mut meter, 35.0, &[], &[], &[]);
         assert_eq!(heavy(&meter), []);
     }
 
@@ -328,30 +382,114 @@ mod tests {
         measure(&mut meter, 0.0, &rows(0.0), &[7], &[30]);
         measure(&mut meter, 30.0, &rows(300.0), &[7], &[30]);
         assert_eq!(heavy(&meter), []);
-        // The job ended. The shell gets all of its time.
-        measure(&mut meter, 35.0, &[(6, 1, 6, 0.0, 600.0)], &[], &[]);
+        // The job ended. The shell gets all of its time, also the part since the last measurement.
+        measure(&mut meter, 35.0, &[(6, 1, 6, 0.0, 700.0)], &[], &[]);
         assert_eq!(heavy(&meter), [], "{:?}", meter.groups);
 
         // The same shell starts heavy work beside the queue process.
         let mut meter = HeavyMeter::default();
         measure(&mut meter, 0.0, &rows(0.0), &[7], &[30]);
         let mut both = rows(300.0).to_vec();
-        both.push((40, 6, 6, 150.0, 0.0));
+        both.push((95, 6, 6, 150.0, 0.0));
         measure(&mut meter, 30.0, &both, &[7], &[30]);
         assert_eq!(heavy(&meter), [(6, 5.0)]);
+    }
+
+    #[test]
+    fn a_series_of_short_jobs_is_not_heavy() {
+        let mut meter = HeavyMeter::default();
+        let mut ended = 0.0;
+        for n in 0..12 {
+            // Each job uses 8 cores and ends soon after a measurement. The process number of each
+            // queue process is new. Nobody can measure the last job, as with "sudo".
+            let queue = 100 + 2 * n;
+            let rows = [
+                (5, 1, 5, 0.0, ended),
+                (6, 5, 6, 0.0, ended),
+                (queue, 6, 6, 0.0, 16.0),
+                (queue + 1, queue, queue + 1, 8.0, 0.0),
+            ];
+            measure(&mut meter, 5.0 * f64::from(n), &rows, &[queue], &[]);
+            assert_eq!(heavy(&meter), [], "{n}");
+            ended += 40.0;
+        }
+        measure(&mut meter, 60.0, &[(5, 1, 5, 0.0, 9999.0)], &[], &[]);
+        assert_eq!(heavy(&meter), []);
+    }
+
+    #[test]
+    fn a_process_that_one_measurement_missed_does_not_count_from_its_start() {
+        let mut meter = HeavyMeter::default();
+        let other = (50, 1, 50, 0.0, 0.0);
+        measure(
+            &mut meter,
+            0.0,
+            &[(10, 1, 10, 5000.0, 0.0), other],
+            &[],
+            &[],
+        );
+        measure(&mut meter, 5.0, &[other], &[], &[]);
+        measure(
+            &mut meter,
+            10.0,
+            &[(10, 1, 10, 5001.0, 0.0), other],
+            &[],
+            &[],
+        );
+        assert_eq!(heavy(&meter), []);
+    }
+
+    #[test]
+    fn a_command_never_has_more_cores_than_the_computer() {
+        let mut meter = HeavyMeter::default();
+        measure(&mut meter, 0.0, &[(10, 1, 10, 0.0, 0.0)], &[], &[]);
+        measure(&mut meter, 30.0, &[(10, 1, 10, 9000.0, 0.0)], &[], &[]);
+        assert_eq!(heavy(&meter), [(10, 10.0)]);
+    }
+
+    #[test]
+    fn a_computer_with_one_core_can_give_a_warning() {
+        assert_eq!([1, 2, 4, 10].map(limit), [0.8, 1.5, 1.5, 3.0]);
+    }
+
+    #[test]
+    fn the_main_process_did_the_work_of_the_last_seconds() {
+        let mut meter = HeavyMeter::default();
+        // The shell 10 started the server 11 long ago, and now it runs the build 12. The shell 20
+        // works itself while "sleep" waits.
+        let rows = |cpu: f64| {
+            [
+                (10, 1, 10, 0.0, 0.0),
+                (11, 10, 10, 5000.0, 0.0),
+                (12, 10, 10, cpu, 0.0),
+                (20, 1, 20, cpu, 0.0),
+                (21, 20, 20, 0.0, 0.0),
+            ]
+        };
+        measure(&mut meter, 0.0, &rows(0.0), &[], &[]);
+        measure(&mut meter, 30.0, &rows(200.0), &[], &[]);
+        let main = |group| meter.main_process(group, |pid| pid == 10 || pid == 20);
+        assert_eq!((main(10), main(20)), (Some(12), Some(20)));
     }
 
     #[test]
     fn the_main_process_is_the_command_below_the_shells() {
         let mut meter = HeavyMeter::default();
         let rows = [
-            (10, 1, 10, 9.0, 0.0),
+            (10, 1, 10, 8.0, 0.0),
             (11, 10, 10, 1.0, 0.0),
             (12, 11, 10, 5.0, 0.0),
             (13, 10, 10, 2.0, 0.0),
             (20, 1, 20, 1.0, 0.0),
         ];
-        measure(&mut meter, 0.0, &rows, &[], &[]);
+        measure(
+            &mut meter,
+            0.0,
+            &rows.map(|row| (row.0, row.1, row.2, 0.0, 0.0)),
+            &[],
+            &[],
+        );
+        measure(&mut meter, 5.0, &rows, &[], &[]);
         let main = |group| meter.main_process(group, |pid| pid == 10 || pid == 20);
         assert_eq!(main(10), Some(11), "with its child, it used the most");
         assert_eq!(main(20), Some(20), "only a shell");

@@ -418,12 +418,16 @@ impl Dashboard {
 
     fn measure_heavy(&mut self) {
         let with_queue = self.snapshot.active.iter().filter(|job| job.has_queue);
-        let queues = with_queue.filter_map(|active| active.job.pid).collect();
+        let jobs = with_queue.map(|active| &active.job);
+        let jobs = jobs.chain(&self.snapshot.waiting);
+        let queues = jobs.filter_map(|job| job.pid).collect();
         let members = self.meters.iter().flat_map(|active| active.meter.pids());
         let members = members.collect();
         let now = self.began.elapsed().as_secs_f64();
+        let cores = crate::cores::all();
+        let (tasks, usage) = (sys::tasks(), sys::task_use);
         self.heavy
-            .measure(now, sys::tasks(), sys::task_use, &queues, &members);
+            .measure(now, tasks, usage, &queues, &members, cores);
     }
 
     fn use_processes(&mut self, processes: &[Process]) {
@@ -972,6 +976,8 @@ mod tests {
         let start = |folder: PathBuf, output: process::Stdio| {
             let mut command = Command::new("sleep");
             command.arg("60").current_dir(folder).stdout(output);
+            // The error output of the tests can be a file of a real session.
+            command.stderr(process::Stdio::null());
             command.spawn().unwrap()
         };
         let mut started = [
@@ -982,7 +988,7 @@ mod tests {
         ];
         let [shell, cargo, app] = started.each_ref().map(|child| child.id() as i32);
         let tasks = [(shell, 1, shell), (cargo, shell, shell), (app, 1, app)];
-        let cpu = 60.0 * crate::cores::all() as f64;
+        let cpu = 30.0 * crate::cores::all() as f64;
         for time in [0.0, 30.0] {
             let tasks = tasks.map(|(pid, parent, group)| Task {
                 pid,
@@ -999,7 +1005,14 @@ mod tests {
             };
             let (queues, members) = Default::default();
             let heavy = &mut test.dashboard.heavy;
-            heavy.measure(time, tasks.into(), usage, &queues, &members);
+            heavy.measure(
+                time,
+                tasks.into(),
+                usage,
+                &queues,
+                &members,
+                crate::cores::all(),
+            );
         }
         let processes = [
             process(shell, 1, "/bin/zsh -c cargo test | tail"),
