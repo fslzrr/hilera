@@ -1087,14 +1087,15 @@ fn a_job_without_a_measurement_passes_a_job_that_must_measure() {
     until("it waits", || queue.status().contains("waiting 1: auto"));
     let two = queue.start_in_folder(&[], "two");
     queue.until_file("two/runs");
-    assert!(queue.status().contains("active: one (0 min)\n"));
+    let status = "active: one (0 min)\nactive: two (0 min)\nwaiting 1: auto\n";
+    assert_eq!(queue.status(), status);
     queue.finish_in_folder("two", two);
     queue.finish_in_folder("one", one);
     assert_eq!(code(auto), Some(0));
 }
 
 #[test]
-fn a_long_job_starts_beside_another_one_only_after_a_measurement() {
+fn a_long_job_does_not_start_beside_a_new_job() {
     let queue = Queue::new();
     let one = queue.start_in_folder(&[], "one");
     queue.until_file("one/runs");

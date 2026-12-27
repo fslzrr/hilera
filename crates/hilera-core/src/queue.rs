@@ -233,6 +233,12 @@ impl Queue {
             .iter()
             .map(|id| (id, self.ticket_facts(id, place)))
             .collect();
+        // If the main place is free, an exclusive job at the front takes it and waits there for the end
+        // of the other job. Also a short job must then not take the place before it.
+        let is_kept = |(_, facts): &(&String, Facts)| place == Place::Main && facts.exclusive;
+        if jobs.first().is_some_and(is_kept) {
+            return None;
+        }
         first_beside(&jobs, folder, available, now())
     }
 
@@ -523,6 +529,32 @@ mod tests {
         let first = |place| queue.first_beside(&tickets, place, "/a", FREE_MEMORY);
         assert_eq!(first(Place::Beside), Some(&tickets[0]));
         assert_eq!(first(Place::Main), None);
+    }
+
+    #[test]
+    fn no_job_takes_the_main_place_before_an_exclusive_job_at_the_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::open(Paths {
+            dir: dir.path().into(),
+            log: dir.path().join("events.jsonl"),
+        });
+        let tickets = ["0-1797733603.952373-7", "0-1797733604.952373-8"].map(String::from);
+        let exclusive = Facts {
+            beside: false,
+            exclusive: true,
+            ..facts("/b")
+        };
+        let short = Facts {
+            short: true,
+            ..facts("/c")
+        };
+        for (id, facts) in tickets.iter().zip([exclusive, short]) {
+            fs::write(dir.path().join(format!("{FACTS}{id}")), facts.to_json(7)).unwrap();
+        }
+        let first = |tickets, place| queue.first_beside(tickets, place, "/a", 2);
+        assert_eq!(first(&tickets, Place::Main), None);
+        assert_eq!(first(&tickets, Place::Beside), Some(&tickets[1]));
+        assert_eq!(first(&tickets[1..], Place::Main), Some(&tickets[1]));
     }
 
     #[test]
