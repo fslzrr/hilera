@@ -94,11 +94,11 @@ impl Icon {
     }
 }
 
-/// A line in the color of the soft text in the window. Nobody can click these lines, and macOS makes
-/// such lines so pale that they are hard to read.
+/// A line about the queue. Nobody can click it, and macOS makes such lines so pale that they are hard
+/// to read. So it has its own color.
 fn readable(line: &str) -> Retained<NSAttributedString> {
     let font = NSFont::menuFontOfSize(0.0);
-    let color = soft();
+    let color = line_color();
     // SAFETY: AppKit sets these names before the app starts, and it never changes them.
     let names = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
     let values: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
@@ -107,10 +107,12 @@ fn readable(line: &str) -> Retained<NSAttributedString> {
     unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(line), &attributes) }
 }
 
-/// The color `soft` of the window. macOS asks for it each time that it draws the menu, so it follows
-/// light and dark mode. macOS also makes a line pale if its color is a fixed color or a color of the
-/// system, for example `labelColor`.
-fn soft() -> Retained<NSColor> {
+/// The color of the lines about the queue. The menu is translucent, so this has a contrast of 4.5 also
+/// in a light menu over black and in a dark menu over white.
+///
+/// macOS asks for it each time that it draws the menu, so it follows light and dark mode. macOS also
+/// makes a line pale if its color is a fixed color or a color of the system, for example `labelColor`.
+fn line_color() -> Retained<NSColor> {
     let color = RcBlock::new(|appearance: NonNull<NSAppearance>| {
         // SAFETY: AppKit gives a valid appearance, and it sets the names before the app starts.
         let (appearance, light, dark) = unsafe {
@@ -124,7 +126,7 @@ fn soft() -> Retained<NSColor> {
         let is_dark = appearance
             .bestMatchFromAppearancesWithNames(&names)
             .is_some_and(|name| &*name == dark);
-        let [_, red, green, blue] = if is_dark { 0x9a9ea5_u32 } else { 0x5d6268 }
+        let [_, red, green, blue] = if is_dark { 0xd9dbde_u32 } else { 0x3c4045 }
             .to_be_bytes()
             .map(|part| f64::from(part) / 255.0);
         let color = NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0);
