@@ -6,11 +6,14 @@
 //! - `tray` has the icon in the tray, with its menu.
 //! - `cancel` stops jobs.
 //! - `bundle` finds `Hilera.app` on macOS.
+//! - `command` adds the command `hilera` to the terminal on macOS.
 //! - `instance` makes sure that a queue has one app at most.
 
 #[cfg(target_os = "macos")]
 pub mod bundle;
 mod cancel;
+#[cfg(target_os = "macos")]
+mod command;
 mod instance;
 mod live;
 mod tray;
@@ -87,6 +90,8 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         panic::set_hook(usual);
         Live::start(paths.clone(), cx);
         Cancels::start(paths, cx);
+        #[cfg(target_os = "macos")]
+        command::Command::start(cx);
         cx.set_global(Main::default());
         cx.set_global(Public {
             instance,

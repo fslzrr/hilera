@@ -2,6 +2,35 @@
 
 `hilera` is one queue for all heavy work on this Mac: builds, test runs, full checks and renders. Usually one job runs, and a second job can run beside it if the computer has room. The other jobs wait. Normal jobs run in the order in which they came, and low jobs run after them. A job that waited 20 minutes goes to the front.
 
+## Install
+
+You need a Mac with Apple silicon. The app is tested on macOS 26.
+
+1. Download [Hilera-macos-arm64.dmg](https://github.com/fslzrr/hilera/releases/latest/download/Hilera-macos-arm64.dmg) and open it.
+2. Double-click Hilera. If macOS asks, click "Open".
+
+Hilera installs itself in the Applications folder, adds the command `hilera` to the terminal and opens its window. It needs no password. Then open a new terminal and start a first job:
+
+```sh
+hilera "my first job" sleep 10
+```
+
+The window shows the job.
+
+The app does these things at its start:
+
+- If no Hilera is installed, the app in the DMG file copies itself to `/Applications`, or to `~/Applications` if you cannot change that folder. Then it opens the copy.
+- It makes the link `~/.local/bin/hilera`, which leads to the program in the app. A new version of the app is therefore also the new version of the command. If another program has this name, the app does not change it and shows a message.
+- If no startup file of your shell adds `~/.local/bin` to `PATH`, the app adds one line to `~/.zshenv`, or to the profile file of Bash. The line ends with "added by Hilera". For another shell, the window tells you to add the folder.
+
+If Hilera is already installed, the app in the DMG file does not replace it. To change the version by hand, quit Hilera and drag the app from the DMG file to the Applications folder. Jobs that run or wait continue with the old version.
+
+To remove Hilera, delete the app, the link `~/.local/bin/hilera` and the line in the file of your shell. The folder `~/Library/Application Support/hilera` has the data of the queue.
+
+To compare the download with the checksum of the release, download `SHA256SUMS` from the [release page](https://github.com/fslzrr/hilera/releases/latest) to the same folder and run `shasum -a 256 -c SHA256SUMS`.
+
+On Linux, or to change the code, build Hilera from source. "Build from source" tells you how.
+
 ## Use
 
 ```sh
@@ -12,6 +41,7 @@ hilera --exclusive "<job>" <command>  # runs alone, for example to measure time
 hilera status                    # shows the active jobs and the waiting jobs
 hilera cancel "<job>"            # stops a waiting or active job
 hilera dashboard                 # opens a window that shows the queue
+hilera --version                 # shows the version
 ```
 
 Do not use `kill -9` to stop a job, because its command then continues to run.
@@ -108,15 +138,17 @@ xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>
 
 ## Files
 
-- `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Install" tells you how to build it.
+- `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Build from source" tells you how.
 - `crates/hilera`: the command-line tool in Rust.
 - `crates/hilera-core`: the Rust library that the command-line tool and the app share.
 - `crates/hilera-app`: the window and the tray icon, with GPUI. Only the commands `hilera dashboard` and `hilera app` use it.
-- `macos`: the icon and the other files of `Hilera.app`, with the script `make-app.sh` that makes this app. If you change `Hilera.svg`, run `macos/make-icon.sh`. It needs `rsvg-convert`.
+- `macos`: the icon and the other files of `Hilera.app`, with the script `make-app.sh` that makes this app and the script `make-dmg.sh` that makes the files of a release. If you change `Hilera.svg`, run `macos/make-icon.sh`. It needs `rsvg-convert`.
+- `about.toml` and `about.hbs`: the configuration of `cargo about`, which lists the licenses of the dependencies for a release.
+- `RELEASING.md`: the steps to make a release.
 
 ## The window
 
-On macOS, open the app "Hilera" from Spotlight, Finder or the Dock. "Install" tells you how to make this app. You can also use the command `hilera dashboard`, which works on Linux too. Both ways open the same app: if it already runs, it shows its window.
+On macOS, open the app "Hilera" from Spotlight, Finder or the Dock. You can also use the command `hilera dashboard`, which works on Linux too. Both ways open the same app: if it already runs, it shows its window.
 
 The command `hilera dashboard` starts the app and returns when the window is open. The app continues to run after the terminal or the agent that started it ends. If the app already runs, the command shows the window of that app. Each queue has one app and one tray icon at most.
 
@@ -124,7 +156,7 @@ If the window cannot open, the command shows the reason, and its exit code is 1.
 
 The command `hilera app` does the same, but it runs until you quit the app, and the terminal shows the messages of the app. Use it to find a problem, or to start the app with a service manager. `hilera dashboard` starts this command in the background.
 
-On macOS, both commands use `Hilera.app` if it is in `~/Applications` or `/Applications` and has a link to the same program. The Dock then shows its name and its icon. To keep the app in the Dock, right-click its icon and click "Options" and then "Keep in Dock". An app for another `HILERA_DIR` does not use `Hilera.app`, because a click on "Hilera" must always open the default queue. The Dock then shows the name `hilera` and the icon of a command-line program.
+On macOS, both commands use `Hilera.app` if it is in `~/Applications` or `/Applications` and has the same program, as a copy or through a link. The Dock then shows its name and its icon. To keep the app in the Dock, right-click its icon and click "Options" and then "Keep in Dock". An app for another `HILERA_DIR` does not use `Hilera.app`, because a click on "Hilera" must always open the default queue. The Dock then shows the name `hilera` and the icon of a command-line program.
 
 On Linux with Wayland, an app cannot put its own window in front. If the window is behind another one, the desktop can only mark it.
 
@@ -169,9 +201,9 @@ In a container with a limit for its cores or its memory, the window still shows 
 
 The list of finished jobs and the expected times use all jobs of the last 7 days.
 
-## Install
+## Build from source
 
-If `hilera` is missing, or if you want a new version, run these commands in `~/Development/hilera`, the main folder of the repository:
+This section is for developers. You need Rust. If `hilera` is missing, or if you want a new version, run these commands in `~/Development/hilera`, the main folder of the repository:
 
 ```sh
 cargo build --release --locked
@@ -187,7 +219,9 @@ On macOS, run this command one time to make `Hilera.app`:
 macos/make-app.sh hilera ~/Applications
 ```
 
-The app has a link to the program `hilera` in this folder and no copy of it. An update of `hilera` therefore also updates the app. Run the command again only if you move this folder, or if the files in `macos` change. To remove the app, delete `~/Applications/Hilera.app`. The queue does not need it.
+The app has a link to the program `hilera` in this folder and no copy of it. An update of `hilera` therefore also updates the app. Run the command again only if you move this folder, if the files in `macos` change, or if Finder must show the new version number. To remove the app, delete `~/Applications/Hilera.app`. The queue does not need it.
+
+To move from your own build to a release, first delete `~/Applications/Hilera.app` and the link `~/.local/bin/hilera`. Then follow the steps in "Install". Both versions use the same queue, so no job and no history gets lost.
 
 On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
 
@@ -295,6 +329,10 @@ To test a change without the real queue, set `HILERA_DIR` to an empty folder. Th
 
 ## Callers
 
-The command `hilera` is a link: `~/.local/bin/hilera` starts the program in `~/Development/hilera`. Scripts and agents, for example in Reprise, call this link.
+On the computer of the developer, `~/.local/bin/hilera` is a link to the program in `~/Development/hilera`. Scripts and agents, for example in Reprise, call this link.
 
 The scripts `check-before-push.sh`, `sim-run.sh` and `light-tests.sh` are specific to Reprise and stay in `~/Development/reprise-docs/claude/tools`.
+
+## License
+
+Hilera has the [MIT license](LICENSE). The app also contains the licenses of its dependencies, in `Hilera.app/Contents/Resources/Licenses.html`.

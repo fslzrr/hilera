@@ -200,6 +200,11 @@ fn open(snapshot: Snapshot) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
 #[test]
 fn the_window_draws_all_facts_and_the_details() {
     let (mut cx, window) = open(sample());
+    #[cfg(target_os = "macos")]
+    cx.update(|cx| {
+        use crate::command::{Command, State};
+        Command::set(State::Installed, cx);
+    });
     for id in ["job-0", "job-2", "job-11"] {
         let toggle = |cx: &mut gpui::App| window.update(cx, |this, _, cx| this.toggle(id, cx));
         cx.update(toggle).unwrap();
@@ -233,6 +238,24 @@ fn the_window_draws_all_facts_and_the_details() {
             .save(path)
             .unwrap();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_window_shows_the_new_command_until_the_user_closes_the_message() {
+    use crate::command::{Command, State};
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| {
+        Live::set(Snapshot::default(), cx);
+        start_cancels(cx);
+        Command::set(State::Installed, cx);
+    });
+    let (_, cx) = cx.add_window_view(MainWindow::new);
+    cx.run_until_parked();
+    let place = cx.debug_bounds("Close").unwrap().center();
+    cx.simulate_click(place, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Close").is_none());
 }
 
 #[test]

@@ -311,6 +311,14 @@ fn exit_codes_and_messages() {
 }
 
 #[test]
+fn the_version_is_the_version_of_the_release() {
+    let out = Queue::new().run(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = format!("hilera {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stdout(&out), text);
+}
+
+#[test]
 fn a_command_that_cannot_run_fails_without_a_wait() {
     let queue = Queue::new();
     let blocker = queue.start_blocker();
@@ -907,6 +915,9 @@ fn the_macos_app_always_starts_the_installed_program() {
     let mut plutil = Command::new("plutil");
     let lint = plutil.arg("-lint").arg(contents.join("Info.plist"));
     assert!(lint.output().unwrap().status.success());
+    let info = fs::read_to_string(contents.join("Info.plist")).unwrap();
+    let version = format!("<string>{}</string>", env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.matches(&version).count(), 2, "{info}");
 
     // As "Install" in the README: "mv" replaces the program.
     fs::write(queue.path("new"), "#!/bin/sh\necho new\n").unwrap();
@@ -914,6 +925,28 @@ fn the_macos_app_always_starts_the_installed_program() {
     fs::rename(queue.path("new"), queue.path("hilera")).unwrap();
     let out = Command::new(contents.join("MacOS/Hilera")).output();
     assert_eq!(stdout(&out.unwrap()), "new\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_app_of_a_release_contains_the_program() {
+    let queue = Queue::new();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos/make-app.sh");
+    let source = queue.path("hilera");
+    fs::copy(env!("CARGO_BIN_EXE_hilera"), &source).unwrap();
+    let program = queue.path("Hilera.app/Contents/MacOS/Hilera");
+    // The second run replaces a link, and it must not write through this link.
+    for option in [None, Some("--copy")] {
+        let mut command = Command::new(script);
+        let command = command.args(option).arg(&source).arg(queue.0.path());
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let is_link = fs::symlink_metadata(&program).unwrap().is_symlink();
+        assert_eq!(is_link, option.is_none());
+    }
+    fs::remove_file(&source).unwrap();
+    let out = Command::new(&program).arg("--version").output().unwrap();
+    assert!(out.status.success());
 }
 
 #[cfg(target_os = "linux")]
