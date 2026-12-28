@@ -34,6 +34,11 @@ const REAL_PART: f64 = 0.25;
 /// script can start jobs that end between two measurements.
 const CALLER: f64 = 60.0;
 
+/// The longest time between two measurements in which the time of ended child processes counts, in
+/// seconds. A command can start and end between two measurements, and only its caller then has its
+/// time. In this time, even all cores together stay below `limit`, so the caller gets no blame.
+const MAX_ENDED: f64 = 7.5;
+
 /// Measures all processes of this user. Keep this value and call `measure` every few seconds.
 #[derive(Default)]
 pub struct HeavyMeter {
@@ -142,13 +147,13 @@ impl HeavyMeter {
             } else {
                 known.map_or(0.0, |known| known.caller_until)
             };
-            let is_caller = now < caller_until;
+            let only_own = now < caller_until || seconds > MAX_ENDED;
             let new = match known {
-                Some(known) if is_caller => own - known.own,
+                Some(known) if only_own => own - known.own,
                 Some(known) => own + received.time() - known.cpu() - gone,
                 // It ran before the first measurement, or a measurement missed it.
                 None if self.last.is_none() || task.started < newest => 0.0,
-                None if is_caller => own,
+                None if only_own => own,
                 None => own + received.time(),
             };
             let new = if queued.contains(&task.pid) {
@@ -189,9 +194,13 @@ impl HeavyMeter {
     /// The groups that use more than `limit` cores. The one that uses the most comes first.
     pub fn heavy(&self, limit: f64) -> Vec<Heavy> {
         let heavy = self.groups.iter().filter_map(|(group, samples)| {
-            let time = samples.back()?.end - samples.front()?.start;
-            let cpu: f64 = samples.iter().map(|sample| sample.cpu).sum();
-            let cores = cpu / time.max(SPAN);
+            // The first sample can start before the span. Only its part in the span counts.
+            let from = samples.back()?.end - SPAN;
+            let part = |sample: &Sample| {
+                let seconds = sample.end - sample.start.max(from);
+                sample.cpu * (seconds / (sample.end - sample.start)).clamp(0.0, 1.0)
+            };
+            let cores = samples.iter().map(part).sum::<f64>() / SPAN;
             (cores >= limit).then_some(Heavy {
                 group: *group,
                 cores,
@@ -367,13 +376,37 @@ mod tests {
         let start = [(5, 1, 5, 0.0, 0.0), (10, 5, 10, 0.0, 900.0)];
         measure(&mut meter, 0.0, &start, &[], &[]);
         // The command started processes that ended between two measurements.
-        let work = [(5, 1, 5, 0.0, 0.0), (10, 5, 10, 0.0, 1050.0)];
-        measure(&mut meter, 30.0, &work, &[], &[]);
+        for n in 1..=6 {
+            let ended = 900.0 + 25.0 * f64::from(n);
+            let work = [(5, 1, 5, 0.0, 0.0), (10, 5, 10, 0.0, ended)];
+            measure(&mut meter, 5.0 * f64::from(n), &work, &[], &[]);
+        }
         assert_eq!(heavy(&meter), [(10, 5.0)]);
         // The command ended, and the agent reads its exit code only later.
         measure(&mut meter, 35.0, &[(5, 1, 5, 0.0, 0.0)], &[], &[]);
         measure(&mut meter, 40.0, &[(5, 1, 5, 0.0, 1050.0)], &[], &[]);
         assert_eq!(heavy(&meter), []);
+    }
+
+    #[test]
+    fn a_long_time_between_two_measurements_gives_no_wrong_and_no_late_warning() {
+        // The agent 5 waits for commands. With a closed window, no measurement sees this one.
+        let mut meter = HeavyMeter::default();
+        measure(&mut meter, 0.0, &[(5, 1, 5, 0.0, 0.0)], &[], &[]);
+        measure(&mut meter, 15.0, &[(5, 1, 5, 0.0, 120.0)], &[], &[]);
+        assert_eq!(meter.heavy(0.1), []);
+        measure(&mut meter, 20.0, &[(5, 1, 5, 0.0, 120.0)], &[], &[]);
+        assert_eq!(meter.heavy(0.1), [], "the time does not come later");
+
+        // A group used all cores until shortly before the window opened.
+        let mut meter = HeavyMeter::default();
+        measure(&mut meter, 0.0, &[(10, 1, 10, 0.0, 0.0)], &[], &[]);
+        let mut seen = Vec::new();
+        for time in [15.0, 20.0, 25.0, 30.0, 35.0, 40.0] {
+            measure(&mut meter, time, &[(10, 1, 10, 135.0, 0.0)], &[], &[]);
+            seen.push(heavy(&meter).first().map_or(0.0, |heavy| heavy.1));
+        }
+        assert_eq!(seen, [4.5, 4.5, 4.5, 4.5, 3.0, 0.0]);
     }
 
     #[test]

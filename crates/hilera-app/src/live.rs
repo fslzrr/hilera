@@ -28,9 +28,8 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// How often the thread measures the computer and looks for heavy work outside the queue.
 const MEASURE: Duration = Duration::from_secs(5);
-/// The same while the window is closed and the queue is empty. Half of the time that `heavy` looks
-/// back, so that a warning still goes away soon after the window opens. It must also stay below the
-/// time that is a gap in the chart of the CPU use.
+/// The same while the window is closed and the queue is empty. It must stay below the time that is a
+/// gap in the chart of the CPU use.
 const MEASURE_IDLE: Duration = Duration::from_secs(15);
 /// The start or the end of a job changes more than one file. The thread waits for all of them.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -97,6 +96,17 @@ impl Live {
             state.is_open.store(is_open, Ordering::Relaxed);
             let _ = state.changed.send(());
         }
+    }
+
+    /// Gives the state of the window that the thread would see.
+    #[cfg(test)]
+    pub fn window_state(cx: &mut App) -> Arc<AtomicBool> {
+        let is_open = Arc::new(AtomicBool::new(false));
+        cx.set_global(WindowState {
+            is_open: is_open.clone(),
+            changed: mpsc::channel().0,
+        });
+        is_open
     }
 
     /// Uses these facts and starts no thread.
@@ -196,15 +206,23 @@ impl Watch {
 
     /// Tells if this sees each change of the files.
     fn is_complete(&self) -> bool {
-        self.watcher.is_some() && self.folders.iter().all(Option::is_some)
+        // Somebody can delete a folder and make it again since the last call of `renew`.
+        self.watcher.is_some()
+            && self.folders.iter().all(Option::is_some)
+            && self.folders == self.places().map(folder)
+    }
+
+    /// The folder of the queue and the folder of the log.
+    fn places(&self) -> [&Path; 2] {
+        let log = self.paths.log.parent().unwrap_or(Path::new("."));
+        [self.paths.dir.as_path(), log]
     }
 
     /// Starts to watch the folders. It does nothing if it watches them already. After somebody
     /// deleted a folder, the system does not watch the new folder with the same name.
     fn renew(&mut self) {
-        let log = self.paths.log.parent().unwrap_or(Path::new("."));
-        let paths = [self.paths.dir.as_path(), log];
-        let mut folders = paths.map(folder);
+        let paths = self.places().map(Path::to_path_buf);
+        let mut folders = paths.each_ref().map(|path| folder(path));
         if self.watcher.is_some() && self.folders == folders {
             return;
         }
@@ -220,7 +238,7 @@ impl Watch {
             return;
         };
         // One of the folders can be missing. The other one is still useful.
-        for (n, path) in paths.into_iter().enumerate() {
+        for (n, path) in paths.iter().enumerate() {
             let is_second_name = n == 1 && paths[0] == paths[1];
             if !is_second_name && watcher.watch(path, RecursiveMode::NonRecursive).is_err() {
                 // The next call tries it again if the folder exists.
@@ -291,6 +309,7 @@ mod tests {
             log: dir.path().join("events.jsonl"),
         };
         let log = paths.log.clone();
+        let queue = paths.dir.clone();
         let (updates, mut received) = unbounded();
         let (changed, changes) = mpsc::channel();
         let is_open = Arc::new(AtomicBool::new(true));
@@ -344,6 +363,24 @@ mod tests {
             < 3
         {}
         assert!(opened.elapsed() < MEASURE, "{:?}", opened.elapsed());
+
+        // A job also ends the longer time of a closed window. As in the queue, the ticket has a lock.
+        is_open.store(false, Ordering::Relaxed);
+        let ticket = queue.join(format!("0-{now:017.6}-{}", std::process::id()));
+        let ticket = fs::File::create(ticket).unwrap();
+        ticket.lock().unwrap();
+        changed.send(()).unwrap();
+        let came = Instant::now();
+        let measured = std::iter::repeat_with(|| {
+            futures::executor::block_on(received.next())
+                .unwrap()
+                .unwrap()
+        })
+        .find(|snapshot| snapshot.computer.len() == 4)
+        .unwrap();
+        assert_eq!(measured.waiting.len(), 1);
+        let time = came.elapsed();
+        assert!(time < MEASURE + Duration::from_secs(5), "{time:?}");
 
         drop(received);
         // The next measurement sees that nobody receives the facts.
