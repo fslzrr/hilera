@@ -287,7 +287,11 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         assert_eq!(changes.try_recv(), Err(TryRecvError::Empty), "only a read");
 
+        assert!(watch.is_complete());
         fs::remove_dir_all(&paths.dir).unwrap();
+        fs::create_dir(&paths.dir).unwrap();
+        assert!(!watch.is_complete(), "it does not watch the new folder");
+        fs::remove_dir(&paths.dir).unwrap();
         watch.renew();
         quiet();
         fs::write(&paths.log, "b").unwrap();

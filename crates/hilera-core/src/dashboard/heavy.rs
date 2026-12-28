@@ -37,6 +37,8 @@ const CALLER: f64 = 60.0;
 /// The longest time between two measurements in which the time of ended child processes counts, in
 /// seconds. A command can start and end between two measurements, and only its caller then has its
 /// time. In this time, even all cores together stay below `limit`, so the caller gets no blame.
+/// If the measurements are longer apart, also with an open window on a very slow computer, the work of
+/// short child processes gives no warning.
 const MAX_ENDED: f64 = 7.5;
 
 /// Measures all processes of this user. Keep this value and call `measure` every few seconds.
@@ -385,7 +387,8 @@ mod tests {
         // The command ended, and the agent reads its exit code only later.
         measure(&mut meter, 35.0, &[(5, 1, 5, 0.0, 0.0)], &[], &[]);
         measure(&mut meter, 40.0, &[(5, 1, 5, 0.0, 1050.0)], &[], &[]);
-        assert_eq!(heavy(&meter), []);
+        // The limit is very low, because no command can show more than all cores.
+        assert_eq!(meter.heavy(0.1), []);
     }
 
     #[test]
