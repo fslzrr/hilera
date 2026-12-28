@@ -5,7 +5,9 @@
 //! the bundle, or if a process started the program through its path in the bundle.
 
 use std::{
-    env, fs, io,
+    env,
+    ffi::CStr,
+    fs, io,
     path::{Path, PathBuf},
     process::{self, Command},
 };
@@ -39,10 +41,53 @@ pub(crate) fn folders() -> [PathBuf; 2] {
     ["/Applications".into(), home.join("Applications")]
 }
 
-/// The program of this process, if the bundle contains it. This is the app of a release.
+/// The program of this process, if a bundle contains it. This is the app of a release. The bundle can
+/// have another name, for example "Hilera 2.app" after "Keep Both" in Finder.
 pub(crate) fn released_program() -> Option<PathBuf> {
     let program = fs::canonicalize(env::current_exe().ok()?).ok()?;
-    program.ends_with(PROGRAM).then_some(program)
+    is_released(&program).then_some(program)
+}
+
+fn is_released(program: &Path) -> bool {
+    program.ends_with("Contents/MacOS/Hilera")
+        && app_of(program).is_some_and(|app| app.extension().is_some_and(|end| end == "app"))
+}
+
+/// The bundle that contains this program.
+pub(crate) fn app_of(program: &Path) -> Option<&Path> {
+    program.ancestors().nth(3)
+}
+
+/// The place of this program that the user knows. macOS can start a downloaded app from a hidden
+/// folder with "AppTranslocation" in its path. It mounts the real app there, so the mount has the
+/// real path.
+pub(crate) fn original(program: &Path) -> PathBuf {
+    let is_hidden = program.iter().any(|name| name == "AppTranslocation");
+    let find = || {
+        let mount = rustix::fs::statfs(program).ok()?;
+        let bytes = mount.f_mntfromname.map(|byte| byte as u8);
+        let app = CStr::from_bytes_until_nul(&bytes).ok()?.to_str().ok()?;
+        in_app(program, app.as_ref())
+    };
+    is_hidden
+        .then(find)
+        .flatten()
+        .unwrap_or_else(|| program.into())
+}
+
+/// The path of this program in another place of its bundle.
+fn in_app(program: &Path, app: &Path) -> Option<PathBuf> {
+    Some(app.join(program.strip_prefix(app_of(program)?).ok()?))
+}
+
+/// Tells if the bundle of this program is in one of these folders, with any name.
+pub(crate) fn is_in(program: &Path, folders: &[PathBuf]) -> bool {
+    let parent = app_of(program).and_then(Path::parent);
+    parent.is_some_and(|parent| {
+        folders
+            .iter()
+            .any(|folder| fs::canonicalize(folder).is_ok_and(|folder| folder == parent))
+    })
 }
 
 /// If the user opens the app in the DMG file, this copies the app to a folder for apps and opens the
@@ -52,8 +97,13 @@ pub fn install() -> Result<bool, String> {
     let Some(program) = released_program().filter(|_| is_opened()) else {
         return Ok(false);
     };
+    let folders = folders();
+    // A second copy with the usual name would only confuse the user. The window tells what to do.
+    if is_in(&original(&program), &folders) {
+        return Ok(false);
+    }
     let text = |error: io::Error| format!("cannot install Hilera.app: {}", reason(&error));
-    let Some(app) = copy(&program, &folders()).map_err(text)? else {
+    let Some(app) = copy(&program, &folders).map_err(text)? else {
         return Ok(false);
     };
     // Without "-n", macOS shows this process again, because it has the same bundle ID.
@@ -72,7 +122,7 @@ fn copy(program: &Path, folders: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     {
         return Ok(None);
     }
-    let source = program.ancestors().nth(3).expect("PROGRAM has 3 folders");
+    let source = app_of(program).expect("a bundle contains the program");
     let mut result = Ok(None);
     for folder in folders {
         // An interrupted copy must not look like an app.
@@ -183,6 +233,30 @@ mod tests {
         assert_eq!(copy(&program, &folders).unwrap(), None);
         let text = fs::read_to_string(&installed).unwrap();
         assert_eq!(text, "the version of the user");
+    }
+
+    #[test]
+    fn a_bundle_with_another_name_is_a_release_too() {
+        for app in ["Hilera.app", "Hilera 2.app"] {
+            let program = Path::new("/Applications")
+                .join(app)
+                .join("Contents/MacOS/Hilera");
+            assert!(is_released(&program), "{app}");
+            assert_eq!(original(&program), program);
+        }
+        for program in ["/src/target/release/hilera", "/a/b/Contents/MacOS/Hilera"] {
+            assert!(!is_released(program.as_ref()), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_program_in_the_hidden_folder_has_its_real_path() {
+        // The paths that macOS 26 gives.
+        let hidden = "/private/var/folders/g8/x/T/AppTranslocation/BF32732A/d/Hilera 2.app";
+        let program = Path::new(hidden).join("Contents/MacOS/Hilera");
+        let real = in_app(&program, "/Applications/Hilera 2.app".as_ref()).unwrap();
+        let path = "/Applications/Hilera 2.app/Contents/MacOS/Hilera";
+        assert_eq!(real, Path::new(path));
     }
 
     #[test]

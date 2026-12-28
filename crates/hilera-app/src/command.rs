@@ -8,10 +8,11 @@ use std::{
     io::{self, Write},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
+    process::{self, Stdio},
 };
 
 use gpui::{App, Context, Entity, Global, prelude::*};
-use hilera_core::{Paths, reason, sys};
+use hilera_core::{Paths, reason, say, sys};
 
 use crate::bundle::{self, PROGRAM};
 
@@ -30,11 +31,44 @@ pub enum State {
     /// The app is not in a folder for apps, for example because it runs from the DMG file and another
     /// version is installed.
     WrongFolder,
+    /// The app is in a folder for apps, but it has this name in place of "Hilera".
+    WrongName(String),
     /// The command is new.
     Installed,
     /// The command is new, but the user must add its folder to `PATH`.
     OtherShell,
     Failed(String),
+}
+
+impl State {
+    pub(crate) fn message(&self) -> Option<String> {
+        Some(match self {
+            Self::Hidden => return None,
+            Self::WrongFolder => "This copy of Hilera is not the installed one. To use it, quit Hilera, drag this copy to the Applications folder and open it there.".into(),
+            Self::WrongName(name) => format!("This app has the name \"{name}\", so it cannot add the command \"hilera\". Quit Hilera and rename the app to \"Hilera\" in the Applications folder. If another Hilera is there, delete it first. Then open the app again."),
+            Self::Installed => "Hilera and the command \"hilera\" are installed. Open a new terminal to use the command.".into(),
+            Self::OtherShell => "The command \"hilera\" is in ~/.local/bin. Add this folder to the PATH of your shell to use the command.".into(),
+            Self::Failed(error) => format!("The command \"hilera\" is not ready: {error}"),
+        })
+    }
+
+    /// Shows the message if this copy of the app is the wrong one. Another copy already runs, and its
+    /// window does not know about this copy. This process ends, so it has no window.
+    pub(crate) fn alert(&self) {
+        if !matches!(self, Self::WrongFolder | Self::WrongName(_)) {
+            return;
+        }
+        let script =
+            "on run {theMessage}\nactivate\ndisplay alert \"Hilera\" message theMessage\nend run";
+        let mut alert = process::Command::new("/usr/bin/osascript");
+        alert.args(["-e", script]).args(self.message());
+        // `hilera dashboard` waits until the output closes, and the alert stays open for longer.
+        alert.stdin(Stdio::null());
+        alert.stdout(Stdio::null()).stderr(Stdio::null());
+        if let Err(error) = alert.spawn() {
+            say!("cannot show a message: {}", reason(&error));
+        }
+    }
 }
 
 pub struct Command {
@@ -70,6 +104,8 @@ pub fn install_here(paths: &Paths) -> State {
         return State::Hidden;
     }
     let shell = sys::login_shell().unwrap_or_default();
+    // A link to the hidden folder of macOS would stop to work.
+    let program = bundle::original(&program);
     install(&program, &bundle::folders(), &home, &shell)
 }
 
@@ -77,7 +113,13 @@ fn install(program: &Path, folders: &[PathBuf], home: &Path, shell: &Path) -> St
     let is_installed = |folder: &PathBuf| leads_to(&folder.join(PROGRAM), program);
     // A link to the DMG file would stop to work.
     if !folders.iter().any(is_installed) {
-        return State::WrongFolder;
+        let name = bundle::app_of(program).and_then(Path::file_stem);
+        return match name {
+            Some(name) if bundle::is_in(program, folders) => {
+                State::WrongName(name.to_string_lossy().into())
+            }
+            _ => State::WrongFolder,
+        };
     }
     let link = home.join(FOLDER).join("hilera");
     let is_new_link = match add_link(program, &link) {
@@ -163,7 +205,7 @@ fn add_line(file: &Path, line: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs::File, process};
+    use std::{fs::File, os::unix::fs::PermissionsExt};
 
     struct Sample {
         _dir: tempfile::TempDir,
@@ -263,6 +305,51 @@ mod tests {
         s.folders = ["/no/folder".into()];
         assert_eq!(s.install("/bin/zsh"), State::WrongFolder);
         assert!(!s.link.exists() && !s.home.join(".zshenv").exists());
+    }
+
+    #[test]
+    fn an_app_with_another_name_changes_nothing_and_gives_a_message() {
+        let s = Sample::new();
+        let program = s.folders[0].join("Hilera 2.app/Contents/MacOS/Hilera");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        File::create(&program).unwrap();
+        // The app with the usual name can be there or not.
+        for _ in 0..2 {
+            let state = install(&program, &s.folders, &s.home, "/bin/zsh".as_ref());
+            assert_eq!(state, State::WrongName("Hilera 2".into()));
+            assert!(!s.link.exists() && !s.home.join(".zshenv").exists());
+            let _ = fs::remove_dir_all(s.folders[0].join("Hilera.app"));
+        }
+    }
+
+    /// The checks on GitHub have fish. Without fish, this test does nothing.
+    #[test]
+    fn a_new_fish_shell_finds_the_command() {
+        let fish = |args: &[&str], home: &Path| {
+            process::Command::new("fish")
+                .args(args)
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+                .output()
+        };
+        let s = Sample::new();
+        if fish(&["--version"], &s.home).is_err() {
+            assert!(env::var_os("CI").is_none(), "the checks need fish");
+            eprintln!("fish is not installed");
+            return;
+        }
+        fs::set_permissions(&s.program, fs::Permissions::from_mode(0o755)).unwrap();
+        let find = |option| {
+            let out = fish(&[option, "command -s hilera"], &s.home).unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(find("-c"), "", "the command is not there before");
+        assert_eq!(s.install("/opt/homebrew/bin/fish"), State::Installed);
+        // The terminal starts a login shell. A script does not.
+        for option in ["-c", "-lc"] {
+            assert_eq!(find(option).trim(), s.link.to_str().unwrap(), "{option}");
+        }
     }
 
     #[test]

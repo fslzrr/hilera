@@ -671,14 +671,15 @@ fn is_shell(command: &str) -> bool {
 
 /// The name of the program, without its folder.
 fn program(command: &str) -> &str {
-    file_name(command.split_whitespace().next().unwrap_or_default())
+    file_name(split_program(command).0)
 }
 
 /// The program and its first argument if that is not an option, for example "cargo test" or
 /// "python3 render.py".
 fn short_command(command: &str) -> String {
-    let program = program(command);
-    let argument = command.split_whitespace().nth(1).map(file_name);
+    let (program, arguments) = split_program(command);
+    let program = file_name(program);
+    let argument = arguments.split_whitespace().next().map(file_name);
     match argument.filter(|argument| !argument.is_empty() && !argument.starts_with('-')) {
         Some(argument) => format!(
             "{program} {}",
@@ -686,6 +687,25 @@ fn short_command(command: &str) -> String {
         ),
         None => program.to_string(),
     }
+}
+
+/// The program of a command and the text after it. A command has one argument per line.
+///
+/// Only a path keeps its spaces. Some programs replace their arguments with one text, for example
+/// "npm run build", and then the first word is the best name.
+fn split_program(command: &str) -> (&str, &str) {
+    let command = command.trim_start();
+    let is_path = ["/", "./", "../"]
+        .iter()
+        .any(|start| command.starts_with(start));
+    let end = if is_path {
+        // The text of such a program can also start with a path, for example
+        // "/a/chrome --type=renderer". It has no lines.
+        command.find('\n').or_else(|| command.find(" --"))
+    } else {
+        command.find(char::is_whitespace)
+    };
+    command.split_at(end.unwrap_or(command.len()))
 }
 
 fn file_name(path: &str) -> &str {
@@ -929,20 +949,25 @@ mod tests {
         assert!((now() - job.queued - 5.0).abs() < 3.0);
     }
 
-    /// The number, the parent and the command.
+    /// The number, the parent and the command. A space or a new line ends an argument. If the
+    /// command has a new line, only a new line does, so an argument can then have a space.
     type Row<'a> = (i32, i32, &'a str);
 
     impl Dashboard {
         fn use_rows(&mut self, rows: &[Row]) {
+            let lines = |row: &Row| match row.2.contains('\n') {
+                true => row.2.to_string(),
+                false => row.2.replace(' ', "\n"),
+            };
             let process = |row: &Row| Process {
                 pid: row.0,
                 parent: row.1,
-                name: program(row.2).into(),
+                name: file_name(lines(row).lines().next().unwrap()).into(),
             };
             let processes: Vec<_> = rows.iter().map(process).collect();
             self.use_processes(&processes, |pid| {
                 let row = rows.iter().find(|row| row.0 == pid)?;
-                Some(row.2.replace(' ', "\n"))
+                Some(lines(row))
             });
         }
     }
@@ -996,6 +1021,21 @@ mod tests {
     }
 
     #[test]
+    fn a_build_with_a_space_in_the_path_of_xcode_gives_a_warning() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        test.update();
+        let xcodebuild = "/Applications/Xcode 26.app/Contents/Developer/usr/bin/xcodebuild";
+        let command = format!("{xcodebuild}\ntest");
+        test.dashboard.use_rows(&[(20, 1, &command)]);
+        let [build] = &test.dashboard.snapshot().outside[..] else {
+            panic!("{:?}", test.dashboard.snapshot().outside);
+        };
+        assert_eq!((build.pid, build.cores), (20, None));
+        assert_eq!(build.command, "xcodebuild test");
+    }
+
+    #[test]
     fn a_build_of_another_user_gives_a_warning_but_a_script_with_its_name_does_not() {
         let _guard = crate::test_guard::starts_processes();
         let mut test = Test::new();
@@ -1006,7 +1046,7 @@ mod tests {
             name: BUILD.into(),
         });
         // The system does not give the arguments of another user.
-        let arguments = |pid| (pid == 21).then(|| "/bin/sh\n/a/xcodebuild".into());
+        let arguments = |pid| (pid == 21).then(|| "/bin/sh\n/a b/xcodebuild".into());
         test.dashboard.use_processes(&processes, arguments);
         let [build] = &test.dashboard.snapshot().outside[..] else {
             panic!("{:?}", test.dashboard.snapshot().outside);
@@ -1095,6 +1135,18 @@ mod tests {
             ("perl -e work", "perl"),
             ("make", "make"),
             ("", ""),
+            ("/a/bin/cargo\ntest\n--workspace", "cargo test"),
+            ("/a b/xcodebuild\ntest", "xcodebuild test"),
+            ("/a b/xcodebuild", "xcodebuild"),
+            ("./a b/xcodebuild\n-scheme\na", "xcodebuild"),
+            ("/a -- b/xcodebuild\ntest", "xcodebuild test"),
+            ("/a b/python3\n/c/render.py\n1", "python3 render.py"),
+            // An argument that starts with "/" is not always a path.
+            ("claude\n/review pull request https://a/b", "claude review"),
+            // Some programs replace their arguments with one text.
+            ("npm run build", "npm run"),
+            ("nginx: master process /a/nginx", "nginx: master"),
+            ("/a/chrome --type=renderer --b=/c/d", "chrome"),
         ];
         for (command, short) in cases {
             assert_eq!(short_command(command), short);

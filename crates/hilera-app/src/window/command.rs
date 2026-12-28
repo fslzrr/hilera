@@ -7,24 +7,11 @@ use crate::command::{Command, State};
 
 pub(super) fn notice(theme: Theme, cx: &App) -> Option<Div> {
     let command = Command::global(cx)?;
-    let (text, color) = match &command.read(cx).state {
-        State::Hidden => return None,
-        State::WrongFolder => (
-            "This copy of Hilera is not the installed one. To use it, quit Hilera, drag this copy to the Applications folder and open it there.".into(),
-            theme.ink,
-        ),
-        State::Installed => (
-            "Hilera and the command \"hilera\" are installed. Open a new terminal to use the command.".into(),
-            theme.ink,
-        ),
-        State::OtherShell => (
-            "The command \"hilera\" is in ~/.local/bin. Add this folder to the PATH of your shell to use the command.".into(),
-            theme.ink,
-        ),
-        State::Failed(error) => (
-            format!("The command \"hilera\" is not ready: {error}"),
-            theme.warning,
-        ),
+    let state = &command.read(cx).state;
+    let text = state.message()?;
+    let color = match state {
+        State::Failed(_) => theme.warning,
+        _ => theme.ink,
     };
     Some(
         div()
