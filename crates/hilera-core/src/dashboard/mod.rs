@@ -9,6 +9,7 @@ mod lookup;
 mod text;
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
@@ -40,6 +41,10 @@ const KEEP: f64 = 7.0 * 86_400.0;
 /// `update_jobs` reads all facts again after this time, also if no file changed. The title of a
 /// thread and the branch of a folder can change without a change of the queue.
 const MAX_AGE: Duration = Duration::from_secs(60);
+
+/// The program of a build that must run in the queue. It gives a warning at once, also if it does
+/// not use many cores yet.
+const BUILD: &str = "xcodebuild";
 
 /// Collects the facts. Keep this value, because it has the log, the titles and the use of
 /// the computer.
@@ -371,9 +376,10 @@ impl Dashboard {
 
         self.measure_active(now);
         self.measure_heavy();
-        // If "ps" fails, the old values stay.
-        if let Ok(processes) = sys::processes() {
-            self.use_processes(&processes);
+        let processes = sys::processes();
+        // If the system does not give the processes, the old values stay.
+        if !processes.is_empty() {
+            self.use_processes(&processes, sys::arguments);
         }
         let folders = &self.active_folders;
         for (n, active) in self.snapshot.active.iter_mut().enumerate() {
@@ -440,7 +446,18 @@ impl Dashboard {
             .measure(now, tasks, usage, &queues, &members, cores);
     }
 
-    fn use_processes(&mut self, processes: &[Process]) {
+    /// `arguments` gives the arguments of a process. To read them for all processes takes much
+    /// longer than to read the names, so this asks only for the processes that need it.
+    fn use_processes(&mut self, processes: &[Process], arguments: impl Fn(i32) -> Option<String>) {
+        let known = RefCell::new(HashMap::new());
+        let command = |process: &Process| -> String {
+            let mut known = known.borrow_mut();
+            let command = known.entry(process.pid).or_insert_with(|| {
+                // The system does not give the arguments of another user.
+                arguments(process.pid).unwrap_or_else(|| process.name.clone())
+            });
+            command.clone()
+        };
         let active = &self.snapshot.active;
         let with_queue = active.iter().filter(|active| active.has_queue);
         let members: HashSet<_> = with_queue
@@ -464,24 +481,29 @@ impl Dashboard {
         let mut outside = Vec::new();
         let mut listed = HashSet::new();
         for process in processes {
-            if !is_build(&process.command) || members.contains(&process.pid) {
+            if process.name != BUILD || members.contains(&process.pid) {
+                continue;
+            }
+            let command_line = command(process);
+            // A script can have this name too. Its program is a shell.
+            if program(&command_line) != BUILD {
                 continue;
             }
             let group = self.heavy.group_of(process.pid);
             listed.extend(group);
-            let places = self.places(process, group, processes);
+            let places = self.places(process, group, processes, command);
             if !is_of_orphan(&places.folder) {
-                outside.push(self.outside(process, None, &places));
+                outside.push(self.outside(process.pid, &command_line, None, &places));
             }
         }
 
-        let commands: HashMap<_, _> = processes
+        let by_pid: HashMap<_, _> = processes
             .iter()
             .map(|process| (process.pid, process))
             .collect();
         let is_shell = |pid| {
-            let process = commands.get(&pid);
-            process.is_some_and(|process| is_shell(&process.command))
+            let process = by_pid.get(&pid);
+            process.is_some_and(|process| is_shell(&command(process)))
         };
         for heavy in self.heavy.heavy(heavy::limit(crate::cores::all())) {
             if listed.contains(&heavy.group) {
@@ -489,12 +511,13 @@ impl Dashboard {
             }
             let main = self.heavy.main_process(heavy.group, is_shell);
             // It can be gone since the measurement.
-            let Some(process) = main.and_then(|pid| commands.get(&pid)) else {
+            let Some(process) = main.and_then(|pid| by_pid.get(&pid)) else {
                 continue;
             };
-            let places = self.places(process, Some(heavy.group), processes);
+            let places = self.places(process, Some(heavy.group), processes, command);
             if self.lookup.is_work_folder(&places.folder) && !is_of_orphan(&places.folder) {
-                outside.push(self.outside(process, Some(heavy.cores), &places));
+                let cores = Some(heavy.cores);
+                outside.push(self.outside(process.pid, &command(process), cores, &places));
             }
         }
         self.snapshot.outside = outside;
@@ -502,20 +525,26 @@ impl Dashboard {
 
     /// The folder and the session of a command. In a pipe, only the shell that started the command
     /// has the output file with the session. This shell is the first process of the group.
-    fn places(&mut self, process: &Process, group: Option<i32>, all: &[Process]) -> Places {
-        let mut places = self.lookup.places(process.pid, &process.command);
+    fn places(
+        &mut self,
+        process: &Process,
+        group: Option<i32>,
+        all: &[Process],
+        command: impl Fn(&Process) -> String,
+    ) -> Places {
+        let mut places = self.lookup.places(process.pid, &command(process));
         if places.session.is_empty()
             && let Some(first) = all.iter().find(|first| Some(first.pid) == group)
         {
-            places.session = self.lookup.places(first.pid, &first.command).session;
+            places.session = self.lookup.places(first.pid, &command(first)).session;
         }
         places
     }
 
-    fn outside(&mut self, process: &Process, cores: Option<f64>, places: &Places) -> Outside {
+    fn outside(&mut self, pid: i32, command: &str, cores: Option<f64>, places: &Places) -> Outside {
         Outside {
-            pid: process.pid,
-            command: short_command(&process.command),
+            pid,
+            command: short_command(command),
             cores,
             folder: self.lookup.short(&places.folder),
             thread: self.lookup.thread("", &places.session, LIVE),
@@ -632,12 +661,6 @@ fn family(processes: &[Process], root: i32) -> HashSet<i32> {
         }
     }
     found
-}
-
-/// Tells if a command is a build that must run in the queue. It gives a warning at once, also if it
-/// does not use many cores yet.
-fn is_build(command: &str) -> bool {
-    program(command) == "xcodebuild"
 }
 
 fn is_shell(command: &str) -> bool {
@@ -813,13 +836,12 @@ mod tests {
         assert!(test.dashboard.snapshot().active.iter().all(usage));
 
         // A build of each job is a part of the queue.
-        let processes = [
-            process(GONE, 1, "hilera long"),
-            process(8, GONE, "xcodebuild"),
-            process(GONE - 1, 1, "hilera short"),
-            process(9, GONE - 1, "xcodebuild"),
-        ];
-        test.dashboard.use_processes(&processes);
+        test.dashboard.use_rows(&[
+            (GONE, 1, "hilera long"),
+            (8, GONE, "xcodebuild"),
+            (GONE - 1, 1, "hilera short"),
+            (9, GONE - 1, "xcodebuild"),
+        ]);
         assert_eq!(test.dashboard.snapshot().outside, []);
 
         fs::remove_file(test.dir.path().join("active")).unwrap();
@@ -907,11 +929,21 @@ mod tests {
         assert!((now() - job.queued - 5.0).abs() < 3.0);
     }
 
-    fn process(pid: i32, parent: i32, command: &str) -> Process {
-        Process {
-            pid,
-            parent,
-            command: command.into(),
+    /// The number, the parent and the command.
+    type Row<'a> = (i32, i32, &'a str);
+
+    impl Dashboard {
+        fn use_rows(&mut self, rows: &[Row]) {
+            let process = |row: &Row| Process {
+                pid: row.0,
+                parent: row.1,
+                name: program(row.2).into(),
+            };
+            let processes: Vec<_> = rows.iter().map(process).collect();
+            self.use_processes(&processes, |pid| {
+                let row = rows.iter().find(|row| row.0 == pid)?;
+                Some(row.2.replace(' ', "\n"))
+            });
         }
     }
 
@@ -922,16 +954,15 @@ mod tests {
         test.queued("now", "a job", 7, now());
         let files = test.active(7, now(), "a job");
         test.update();
-        let processes = [
-            process(1, 0, "init"),
-            process(7, 1, "hilera a job"),
-            process(8, 7, "sh build.sh"),
-            process(9, 8, "/usr/bin/xcodebuild test"),
-            process(20, 1, "xcodebuild"),
-            process(21, 1, "vim xcodebuild"),
-            process(22, 1, "/usr/bin/xcodebuild-log"),
-        ];
-        test.dashboard.use_processes(&processes);
+        test.dashboard.use_rows(&[
+            (1, 0, "init"),
+            (7, 1, "hilera a job"),
+            (8, 7, "sh build.sh"),
+            (9, 8, "/usr/bin/xcodebuild test"),
+            (20, 1, "xcodebuild"),
+            (21, 1, "vim xcodebuild"),
+            (22, 1, "/usr/bin/xcodebuild-log"),
+        ]);
         let snapshot = test.dashboard.snapshot();
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
         assert_eq!(outside, [20]);
@@ -949,23 +980,38 @@ mod tests {
         });
         let table: Vec<_> = builds
             .iter()
-            .map(|build| process(build.id() as i32, 1, "xcodebuild test"))
+            .map(|build| (build.id() as i32, 1, "xcodebuild test"))
             .collect();
         test.update();
-        test.dashboard.use_processes(&table);
+        test.dashboard.use_rows(&table);
         let snapshot = test.dashboard.snapshot();
         let active = &snapshot.active[0];
         assert_eq!((active.has_queue, active.usage), (false, None));
         let outside: Vec<_> = snapshot.outside.iter().map(|build| build.pid).collect();
-        assert_eq!(
-            outside,
-            [table[1].pid],
-            "only the build in the other folder"
-        );
+        assert_eq!(outside, [table[1].0], "only the build in the other folder");
         for mut build in builds {
             build.kill().unwrap();
             build.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn a_build_of_another_user_gives_a_warning_but_a_script_with_its_name_does_not() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut test = Test::new();
+        test.update();
+        let processes = [20, 21].map(|pid| Process {
+            pid,
+            parent: 1,
+            name: BUILD.into(),
+        });
+        // The system does not give the arguments of another user.
+        let arguments = |pid| (pid == 21).then(|| "/bin/sh\n/a/xcodebuild".into());
+        test.dashboard.use_processes(&processes, arguments);
+        let [build] = &test.dashboard.snapshot().outside[..] else {
+            panic!("{:?}", test.dashboard.snapshot().outside);
+        };
+        assert_eq!((build.pid, build.command.as_str()), (20, BUILD));
     }
 
     #[test]
@@ -1024,12 +1070,11 @@ mod tests {
                 crate::cores::all(),
             );
         }
-        let processes = [
-            process(shell, 1, "/bin/zsh -c cargo test | tail"),
-            process(cargo, shell, "/a/bin/cargo test --workspace"),
-            process(app, 1, "/Applications/Browser.app/Contents/MacOS/Browser"),
-        ];
-        test.dashboard.use_processes(&processes);
+        test.dashboard.use_rows(&[
+            (shell, 1, "/bin/zsh -c cargo test | tail"),
+            (cargo, shell, "/a/bin/cargo test --workspace"),
+            (app, 1, "/Applications/Browser.app/Contents/MacOS/Browser"),
+        ]);
         for child in &mut started {
             child.kill().unwrap();
             child.wait().unwrap();
@@ -1211,7 +1256,11 @@ mod tests {
 
     #[test]
     fn a_family_ends_also_if_the_table_has_a_circle() {
-        let processes = [process(1, 2, "a"), process(2, 1, "b"), process(3, 9, "c")];
+        let processes = [(1, 2), (2, 1), (3, 9)].map(|(pid, parent)| Process {
+            pid,
+            parent,
+            name: String::new(),
+        });
         assert_eq!(family(&processes, 1), HashSet::from([1, 2]));
         assert_eq!(family(&processes, 9), HashSet::new());
     }

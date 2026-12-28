@@ -94,9 +94,13 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         });
         set_commands(cx);
         Tray::start(cx);
-        // Without a tray icon, nobody can open the window again on Linux.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() && !Tray::is_visible(cx) {
+            if !cx.windows().is_empty() {
+                return;
+            }
+            Live::set_window_open(false, cx);
+            // Without a tray icon, nobody can open the window again on Linux.
+            if !Tray::is_visible(cx) {
                 quit(cx);
             }
         })
@@ -174,6 +178,8 @@ fn show_window(cx: &mut App) {
         return;
     }
     cx.global_mut::<Main>().is_opening = true;
+    // This comes before the window, so that it soon has new facts.
+    Live::set_window_open(true, cx);
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
