@@ -3,7 +3,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   # A pull request that changes the release makes a DMG file without a certificate, as a test.
   pull_request:
     paths: [.github/workflows/release.yml, "macos/**", about.toml, about.hbs, Cargo.lock, LICENSE]
@@ -36,18 +36,23 @@ jobs:
         run: |
           cargo install cargo-about --version 0.9.3 --locked --features cli
           cargo about generate --locked --fail about.hbs --output-file target/Licenses.html
+      - name: Make the app
+        run: |
+          mkdir build
+          macos/make-app.sh --copy target/Licenses.html target/release/hilera build
       - name: Test the DMG file
         if: github.event_name == 'pull_request'
-        run: macos/make-dmg.sh target/release/hilera target/Licenses.html dist
+        run: macos/make-dmg.sh build/Hilera.app dist
       - name: Pack
         # An artifact does not keep the permission to run the program.
-        run: tar -cf build.tar -C target release/hilera Licenses.html
+        run: tar -cf build.tar -C build Hilera.app
       - uses: actions/upload-artifact@v7
         with:
           name: build
           path: build.tar
           retention-days: 5
 
+  # This job has the secrets, so it must never start the program or trust the files of the first job.
   release:
     name: Sign and publish
     if: github.event_name == 'push'
@@ -58,11 +63,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: build
+          path: ${{ runner.temp }}/artifact
       - name: Unpack
-        run: mkdir build && tar -xf build.tar -C build
+        run: |
+          mkdir "$RUNNER_TEMP/build"
+          tar -xf "$RUNNER_TEMP/artifact/build.tar" -C "$RUNNER_TEMP/build"
       - name: Add the certificate to a new keychain
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -88,10 +98,11 @@ jobs:
         run: |
           export NOTARY_KEY=$RUNNER_TEMP/notary.p8
           printf '%s\n' "$NOTARY_KEY_TEXT" >"$NOTARY_KEY"
-          macos/make-dmg.sh build/release/hilera build/Licenses.html dist
+          macos/make-dmg.sh "$RUNNER_TEMP/build/Hilera.app" dist
           rm "$NOTARY_KEY"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         # The release is visible only after both files are complete.
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "Hilera ${GITHUB_REF_NAME#v}"

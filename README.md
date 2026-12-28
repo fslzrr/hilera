@@ -21,7 +21,9 @@ The app does these things at its start:
 
 - If no Hilera is installed, the app in the DMG file copies itself to `/Applications`, or to `~/Applications` if you cannot change that folder. Then it opens the copy.
 - It makes the link `~/.local/bin/hilera`, which leads to the program in the app. A new version of the app is therefore also the new version of the command. If another program has this name, the app does not change it and shows a message.
-- If no startup file of your shell adds `~/.local/bin` to `PATH`, the app adds one line to `~/.zshenv`, or to the profile file of Bash. The line ends with "added by Hilera". For another shell, the window tells you to add the folder.
+- It adds one line to `~/.zshenv`, or to the profile file of Bash. For fish, it makes the file `~/.config/fish/conf.d/hilera.fish`. The line adds `~/.local/bin` to `PATH` if it is not there, and it ends with "added by Hilera". For another shell, the window tells you one time to add the folder.
+
+An app with another `HILERA_DIR` does not change the link or the shell.
 
 If Hilera is already installed, the app in the DMG file does not replace it. To change the version by hand, quit Hilera and drag the app from the DMG file to the Applications folder. Jobs that run or wait continue with the old version.
 
@@ -221,7 +223,7 @@ macos/make-app.sh hilera ~/Applications
 
 The app has a link to the program `hilera` in this folder and no copy of it. An update of `hilera` therefore also updates the app. Run the command again only if you move this folder, if the files in `macos` change, or if Finder must show the new version number. To remove the app, delete `~/Applications/Hilera.app`. The queue does not need it.
 
-To move from your own build to a release, first delete `~/Applications/Hilera.app` and the link `~/.local/bin/hilera`. Then follow the steps in "Install". Both versions use the same queue, so no job and no history gets lost.
+To move from your own build to a release, first quit Hilera and delete `~/Applications/Hilera.app` and the link `~/.local/bin/hilera`. Then follow the steps in "Install". Both versions use the same queue, so no job and no history gets lost.
 
 On Linux, the build needs a C compiler and these packages of Debian or Ubuntu: `pkg-config`, `libfontconfig-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev`. On a server without a display, use this build command. It makes a program without the window, and it does not need these packages:
 

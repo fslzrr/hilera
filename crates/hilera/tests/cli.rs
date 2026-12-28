@@ -934,15 +934,21 @@ fn the_app_of_a_release_contains_the_program() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../macos/make-app.sh");
     let source = queue.path("hilera");
     fs::copy(env!("CARGO_BIN_EXE_hilera"), &source).unwrap();
-    let program = queue.path("Hilera.app/Contents/MacOS/Hilera");
+    fs::write(queue.path("licenses"), "all licenses").unwrap();
+    let contents = queue.path("Hilera.app/Contents");
+    let program = contents.join("MacOS/Hilera");
     // The second run replaces a link, and it must not write through this link.
-    for option in [None, Some("--copy")] {
+    for options in [&[][..], &["--copy", "licenses"]] {
         let mut command = Command::new(script);
-        let command = command.args(option).arg(&source).arg(queue.0.path());
+        let command = command.current_dir(queue.0.path()).args(options);
+        let command = command.arg(&source).arg(queue.0.path());
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
         let is_link = fs::symlink_metadata(&program).unwrap().is_symlink();
-        assert_eq!(is_link, option.is_none());
+        assert_eq!(is_link, options.is_empty());
+    }
+    for file in ["LICENSE.txt", "Licenses.html"] {
+        assert!(contents.join("Resources").join(file).is_file(), "{file}");
     }
     fs::remove_file(&source).unwrap();
     let out = Command::new(&program).arg("--version").output().unwrap();

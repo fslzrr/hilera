@@ -1,5 +1,7 @@
 #!/bin/sh
-# Makes the files of a release from a program: Hilera-macos-arm64.dmg and SHA256SUMS.
+# Makes the files of a release from the app that "make-app.sh --copy" made: Hilera-macos-arm64.dmg
+# and SHA256SUMS. It never starts the program, because the program contains the code of all
+# dependencies, and this script has the secrets.
 #
 # HILERA_IDENTITY is the name of the certificate in the keychain. Without it, the app gets a local
 # signature, which is good for a test only.
@@ -8,14 +10,14 @@
 # Apple notarizes the app and the DMG file.
 set -eu
 
-if [ $# -ne 3 ]; then
-    echo "usage: make-dmg.sh <program> <file with the licenses> <new folder>" >&2
+if [ $# -ne 2 ]; then
+    echo "usage: make-dmg.sh <app> <new folder>" >&2
     exit 2
 fi
 source=$(cd "$(dirname "$0")" && pwd)
 identity=${HILERA_IDENTITY:--}
-mkdir "$3"
-out=$(cd "$3" && pwd)
+mkdir "$2"
+out=$(cd "$2" && pwd)
 dmg=$out/Hilera-macos-arm64.dmg
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -36,17 +38,15 @@ notarize() {
     xcrun notarytool submit "$file" "$@" --wait --timeout 30m | tee "$work/answer"
     if ! grep -q "status: Accepted" "$work/answer"; then
         id=$(sed -n 's/^ *id: //p' "$work/answer" | head -1)
-        [ -z "$id" ] || xcrun notarytool log "$id" "$@" >&2
+        [ -z "$id" ] || xcrun notarytool log "$id" "$@" >&2 || true
         echo "make-dmg.sh: Apple did not accept $file" >&2
         exit 1
     fi
 }
 
 mkdir "$work/content"
-"$source/make-app.sh" --copy "$1" "$work/content"
 app=$work/content/Hilera.app
-cp "$source/../LICENSE" "$app/Contents/Resources/LICENSE.txt"
-cp "$2" "$app/Contents/Resources/Licenses.html"
+ditto "$1" "$app"
 # Apple notarizes only a program with the option "runtime".
 sign --options runtime --entitlements "$source/Hilera.entitlements" "$app"
 codesign --verify --strict "$app"

@@ -4,7 +4,6 @@
 
 use std::{
     env,
-    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::symlink,
@@ -12,7 +11,7 @@ use std::{
 };
 
 use gpui::{App, Context, Entity, Global, prelude::*};
-use hilera_core::reason;
+use hilera_core::{Paths, reason, sys};
 
 use crate::bundle::{self, PROGRAM};
 
@@ -21,6 +20,8 @@ const FOLDER: &str = ".local/bin";
 
 /// Adds the folder to the end, so that it hides no other command.
 const LINE: &str = r#"case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac # added by Hilera"#;
+
+const FISH_LINE: &str = r#"contains -- "$HOME/.local/bin" $PATH; or set -gx PATH $PATH "$HOME/.local/bin" # added by Hilera"#;
 
 /// What the window shows about the installation.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,8 @@ pub enum State {
     WrongFolder,
     /// The command is new.
     Installed,
+    /// The command is new, but the user must add its folder to `PATH`.
+    OtherShell,
     Failed(String),
 }
 
@@ -42,15 +45,6 @@ struct Shared(Entity<Command>);
 impl Global for Shared {}
 
 impl Command {
-    /// Only the app of a release adds the command. A developer makes the link by hand.
-    pub fn start(cx: &mut App) {
-        let (Some(program), Some(home)) = (bundle::released_program(), env::home_dir()) else {
-            return;
-        };
-        let shell = env::var_os("SHELL").unwrap_or_default();
-        Self::set(install(&program, &bundle::folders(), &home, &shell), cx);
-    }
-
     pub(crate) fn set(state: State, cx: &mut App) {
         let this = cx.new(|_| Self { state });
         cx.set_global(Shared(this));
@@ -66,7 +60,20 @@ impl Command {
     }
 }
 
-fn install(program: &Path, folders: &[PathBuf], home: &Path, shell: &OsStr) -> State {
+/// Adds the command if it is missing. Only the app of a release does this. A developer makes the link
+/// by hand, and a test with its own queue must not change the shell.
+pub fn install_here(paths: &Paths) -> State {
+    let (Some(program), Some(home)) = (bundle::released_program(), env::home_dir()) else {
+        return State::Hidden;
+    };
+    if !paths.is_default_queue() {
+        return State::Hidden;
+    }
+    let shell = sys::login_shell().unwrap_or_default();
+    install(&program, &bundle::folders(), &home, &shell)
+}
+
+fn install(program: &Path, folders: &[PathBuf], home: &Path, shell: &Path) -> State {
     let is_installed = |folder: &PathBuf| leads_to(&folder.join(PROGRAM), program);
     // A link to the DMG file would stop to work.
     if !folders.iter().any(is_installed) {
@@ -80,11 +87,19 @@ fn install(program: &Path, folders: &[PathBuf], home: &Path, shell: &OsStr) -> S
             return State::Failed(format!("cannot make {}: {reason}", link.display()));
         }
     };
-    match add_to_path(home, shell) {
+    let Some((file, line)) = startup_file(home, shell) else {
+        return if is_new_link {
+            State::OtherShell
+        } else {
+            State::Hidden
+        };
+    };
+    match add_line(&file, line) {
         Ok(is_new) if is_new || is_new_link => State::Installed,
         Ok(_) => State::Hidden,
         Err(error) => State::Failed(format!(
-            "cannot add ~/{FOLDER} to the PATH of your shell: {}",
+            "cannot change {}: {}",
+            file.display(),
             reason(&error)
         )),
     }
@@ -112,41 +127,37 @@ fn add_link(program: &Path, link: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Returns true if it changed a file of the shell.
-fn add_to_path(home: &Path, shell: &OsStr) -> io::Result<bool> {
-    let shell = Path::new(shell).file_name().and_then(OsStr::to_str);
-    // The files that the shell reads at its start. The first one gets the line.
-    let files: &[&str] = match shell {
+/// The file that each new shell of this type reads, and the line for it.
+fn startup_file(home: &Path, shell: &Path) -> Option<(PathBuf, &'static str)> {
+    match shell.file_name()?.to_str()? {
         // Scripts read this file too.
-        Some("zsh") => &[".zshenv", ".zprofile", ".zshrc", ".zlogin"],
+        "zsh" => Some((home.join(".zshenv"), LINE)),
         // Bash reads only the first of these files that exists.
-        Some("bash") => {
-            let all = &[".bash_profile", ".bash_login", ".profile"];
-            let first = all.iter().position(|file| home.join(file).exists());
-            &all[first.unwrap_or(0)..][..1]
+        "bash" => {
+            let files = [".bash_profile", ".bash_login", ".profile"].map(|file| home.join(file));
+            let first = files.iter().position(|file| file.exists()).unwrap_or(0);
+            Some((files[first].clone(), LINE))
         }
-        _ => return Err(io::Error::other("the app does not know this shell")),
-    };
-    for file in files {
-        match fs::read(home.join(file)) {
-            Ok(text) if has_folder(&String::from_utf8_lossy(&text)) => return Ok(false),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        "fish" => Some((home.join(".config/fish/conf.d/hilera.fish"), FISH_LINE)),
+        _ => None,
     }
-    let path = home.join(files[0]);
-    let mut file = OpenOptions::new().append(true).create(true).open(path)?;
-    // The last line of the file can have no line end.
-    file.write_all(format!("\n{LINE}\n").as_bytes())?;
-    Ok(true)
 }
 
-/// Tells if a file of the shell already adds the folder to `PATH`.
-fn has_folder(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        !line.starts_with('#') && line.contains(FOLDER) && line.to_lowercase().contains("path")
-    })
+/// Returns true if the line is new. Another line can already add the folder in many ways, and this
+/// does not look for it, because the new line then does nothing.
+fn add_line(file: &Path, line: &str) -> io::Result<bool> {
+    match fs::read(file) {
+        Ok(text) if String::from_utf8_lossy(&text).lines().any(|l| l == line) => return Ok(false),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut file = OpenOptions::new().append(true).create(true).open(file)?;
+    // The last line of the file can have no line end.
+    file.write_all(format!("\n{line}\n").as_bytes())?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -217,14 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_is_in_the_path_is_not_added_again() {
+    fn a_line_that_only_looks_like_the_folder_does_not_count() {
         let s = Sample::new();
-        let line = "export PATH=\"$HOME/.local/bin:$PATH\"\n";
-        fs::write(s.home.join(".zshrc"), line).unwrap();
+        let line = "export CLAUDE_PATH=\"$HOME/.local/bin/claude\"\n";
+        fs::write(s.home.join(".zshenv"), line).unwrap();
         assert_eq!(s.install("/bin/zsh"), State::Installed);
-        assert!(!s.home.join(".zshenv").exists());
-        assert_eq!(s.read(".zshrc"), line);
-        assert!(!has_folder("# export PATH=$HOME/.local/bin"));
+        assert_eq!(s.read(".zshenv"), format!("{line}\n{LINE}\n"));
     }
 
     #[test]
@@ -257,8 +266,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_shell_gives_a_message() {
+    fn fish_gets_its_own_file() {
         let s = Sample::new();
-        assert!(matches!(s.install("/opt/fish"), State::Failed(_)));
+        assert_eq!(s.install("/opt/homebrew/bin/fish"), State::Installed);
+        let text = s.read(".config/fish/conf.d/hilera.fish");
+        assert_eq!(text, format!("\n{FISH_LINE}\n"));
+        assert_eq!(s.install("/opt/homebrew/bin/fish"), State::Hidden);
+    }
+
+    #[test]
+    fn an_unknown_shell_gives_a_message_one_time() {
+        let s = Sample::new();
+        assert_eq!(s.install("/opt/nu"), State::OtherShell);
+        assert_eq!(s.install("/opt/nu"), State::Hidden);
+        assert!(leads_to(&s.link, &s.program));
+    }
+
+    #[test]
+    fn the_login_shell_is_known() {
+        assert!(sys::login_shell().is_some_and(|shell| shell.is_absolute()));
     }
 }

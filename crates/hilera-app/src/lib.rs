@@ -65,6 +65,9 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         let _ = wakes.unbounded_send(());
     })
     .map_err(|error| reason(&error))?;
+    // An older app can still run. The command must work then too, so this comes before it.
+    #[cfg(target_os = "macos")]
+    let command = command::install_here(&paths);
     // This comes before the search for a display, because the app that runs has one.
     let Some(instance) = Instance::claim(&paths.dir)? else {
         return Ok(());
@@ -91,7 +94,7 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         Live::start(paths.clone(), cx);
         Cancels::start(paths, cx);
         #[cfg(target_os = "macos")]
-        command::Command::start(cx);
+        command::Command::set(command, cx);
         cx.set_global(Main::default());
         cx.set_global(Public {
             instance,

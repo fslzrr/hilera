@@ -1,6 +1,6 @@
 # Make a release
 
-A tag with a version starts the workflow `.github/workflows/release.yml`. It builds the app, signs it, sends it to Apple and publishes it on GitHub Releases.
+A tag with a version, for example `v1.2.3`, starts the workflow `.github/workflows/release.yml`. It builds the app, signs it, sends it to Apple and publishes it on GitHub Releases.
 
 ## Each release
 
@@ -54,7 +54,8 @@ A pull request that changes the files of a release builds the DMG file, but it s
 cargo build --release --locked
 cargo install cargo-about --version 0.9.3 --locked --features cli
 cargo about generate --locked --fail about.hbs --output-file target/Licenses.html
-macos/make-dmg.sh target/release/hilera target/Licenses.html target/dmg
+macos/make-app.sh --copy target/Licenses.html target/release/hilera target
+macos/make-dmg.sh target/Hilera.app target/dmg
 ```
 
 The folder `target/dmg` must not exist before. The app of this DMG file has only a local signature, so macOS blocks it on another computer.
