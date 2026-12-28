@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process,
+    process::{self, Stdio},
 };
 
 use gpui::{App, Context, Entity, Global, prelude::*};
@@ -62,6 +62,9 @@ impl State {
             "on run {theMessage}\nactivate\ndisplay alert \"Hilera\" message theMessage\nend run";
         let mut alert = process::Command::new("/usr/bin/osascript");
         alert.args(["-e", script]).args(self.message());
+        // `hilera dashboard` waits until the output closes, and the alert stays open for longer.
+        alert.stdin(Stdio::null());
+        alert.stdout(Stdio::null()).stderr(Stdio::null());
         if let Err(error) = alert.spawn() {
             say!("cannot show a message: {}", reason(&error));
         }
