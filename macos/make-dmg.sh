@@ -65,6 +65,8 @@ if [ "${NOTARY_KEY-}" ]; then
     xcrun stapler staple "$dmg"
     # The same questions that macOS asks at the first start.
     spctl --assess --type execute --verbose "$app"
+    # The same question that an installed app asks before it updates itself.
+    codesign --verify --strict --deep -R "$source/update-requirement.txt" "$app"
     spctl --assess --type open --context context:primary-signature --verbose "$dmg"
 fi
 (cd "$out" && shasum -a 256 Hilera-macos-arm64.dmg >SHA256SUMS)

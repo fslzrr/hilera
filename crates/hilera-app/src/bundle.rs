@@ -15,7 +15,7 @@ use std::{
 use hilera_core::{Paths, reason};
 
 /// The same text is in `macos/Info.plist`.
-const ID: &str = "com.fslzrr.hilera";
+pub(crate) const ID: &str = "com.fslzrr.hilera";
 pub(crate) const PROGRAM: &str = "Hilera.app/Contents/MacOS/Hilera";
 
 /// Tells if macOS started this process because the user opened the bundle. macOS then gives no

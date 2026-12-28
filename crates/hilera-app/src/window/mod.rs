@@ -6,6 +6,7 @@
 //! - `copy`: the buttons that copy a fact of a job
 //! - `charts`: the CPU use of the last 30 minutes and the jobs of the last 12 hours
 //! - `history`: the finished jobs of the last 7 days
+//! - `update`: the button that installs a new version
 //! - `title_bar`: the title bar on Linux desktops that do not draw one
 
 mod cancel;
@@ -19,12 +20,13 @@ mod queue;
 mod tests;
 mod theme;
 mod title_bar;
+mod update;
 
 use std::{collections::HashSet, rc::Rc, time::Duration};
 
 use gpui::{
-    Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState,
-    Pixels, Render, SharedString, Window, div, prelude::*, px,
+    App, Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment,
+    ListState, Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hilera_core::{
     dashboard::{HEAVY_SPAN, JobView, Outside, Snapshot, duration},
@@ -32,7 +34,7 @@ use hilera_core::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 
-use crate::{CloseWindow, cancel::Cancels, live::Live};
+use crate::{CloseWindow, cancel::Cancels, live::Live, update::Updates};
 use copy::copy_button;
 pub use theme::load_fonts;
 use theme::{MONO, Theme, icon};
@@ -64,6 +66,9 @@ impl MainWindow {
         #[cfg(target_os = "macos")]
         if let Some(command) = crate::command::Command::global(cx) {
             cx.observe(&command, |_, _, cx| cx.notify()).detach();
+        }
+        if let Some(updates) = Updates::global(cx) {
+            cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         }
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
@@ -180,12 +185,13 @@ impl Render for MainWindow {
             .children(error.map(|error| warning(format!("Cannot read the queue: {error}"), theme)));
         #[cfg(target_os = "macos")]
         let content = content.children(command::notice(theme, cx));
+        let content = content.children(update::notice(theme, cx));
         let Some(snapshot) = snapshot else {
             return frame.child(content.child(div().text_color(theme.soft).child("Loading…")));
         };
         let log_error = snapshot.log_error.as_ref();
         let content = content
-            .child(summary(&snapshot, now, theme))
+            .child(summary(&snapshot, now, theme, cx))
             .children(
                 log_error.map(|error| warning(format!("Cannot read the log: {error}"), theme)),
             )
@@ -216,7 +222,7 @@ impl Render for MainWindow {
     }
 }
 
-fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
+fn summary(snapshot: &Snapshot, now: f64, theme: Theme, cx: &App) -> Div {
     let waiting = snapshot.waiting.len();
     let text = if snapshot.active.is_empty() && waiting == 0 {
         "No job runs or waits".to_string()
@@ -230,7 +236,7 @@ fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
         .justify_between()
         .text_color(theme.soft)
         .child(text)
-        .child(concat!("Version ", env!("CARGO_PKG_VERSION")))
+        .child(update::version(theme, cx))
 }
 
 fn outside(work: &Outside, theme: Theme) -> Div {
