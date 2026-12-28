@@ -39,7 +39,10 @@ impl Icon {
         ]);
         this.show(lines);
         let size = PICTURE_SIZE as u32;
-        let pixels = picture().into_iter().flat_map(|opacity| [0, 0, 0, opacity]);
+        let pixels = picture().flat_map(|pixel| {
+            let opacity = (pixel.posts + pixel.lane) * 255.0;
+            [0, 0, 0, opacity.round() as u8]
+        });
         let picture = tray_icon::Icon::from_rgba(pixels.collect(), size, size)
             .expect("the picture has the right size");
         let icon = TrayIconBuilder::new()
