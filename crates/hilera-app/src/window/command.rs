@@ -13,6 +13,10 @@ pub(super) fn notice(theme: Theme, cx: &App) -> Option<Div> {
             "This copy of Hilera is not the installed one. To use it, quit Hilera, drag this copy to the Applications folder and open it there.".into(),
             theme.ink,
         ),
+        State::WrongName(name) => (
+            format!("This app has the name \"{name}\", so it cannot add the command \"hilera\". Quit Hilera and rename the app to \"Hilera\" in the Applications folder. If another Hilera is there, delete it first. Then open the app again."),
+            theme.ink,
+        ),
         State::Installed => (
             "Hilera and the command \"hilera\" are installed. Open a new terminal to use the command.".into(),
             theme.ink,

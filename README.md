@@ -4,7 +4,7 @@
 
 ## Install
 
-You need a Mac with Apple silicon. The app is tested on macOS 26.
+You need a Mac with Apple silicon and macOS 15 or newer. On an older version, macOS does not open the app and tells you which version it needs.
 
 1. Download [Hilera-macos-arm64.dmg](https://github.com/fslzrr/hilera/releases/latest/download/Hilera-macos-arm64.dmg) and open it.
 2. Double-click Hilera. If macOS asks, click "Open".
@@ -22,6 +22,8 @@ The app does these things at its start:
 - If no Hilera is installed, the app in the DMG file copies itself to `/Applications`, or to `~/Applications` if you cannot change that folder. Then it opens the copy.
 - It makes the link `~/.local/bin/hilera`, which leads to the program in the app. A new version of the app is therefore also the new version of the command. If another program has this name, the app does not change it and shows a message.
 - It adds one line to `~/.zshenv`, or to the profile file of Bash. For fish, it makes the file `~/.config/fish/conf.d/hilera.fish`. The line adds `~/.local/bin` to `PATH` if it is not there, and it ends with "added by Hilera". For another shell, the window tells you one time to add the folder.
+
+The app must have the name "Hilera". If you select "Keep Both" in Finder, the new copy gets another name, for example "Hilera 2". This copy does not add the command, and its window tells you what to do.
 
 An app with another `HILERA_DIR` does not change the link or the shell.
 

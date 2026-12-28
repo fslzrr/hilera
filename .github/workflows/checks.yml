@@ -22,7 +22,8 @@ jobs:
       # A failure on one system must not hide the result of the other system.
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # macOS 15 is the oldest version in "macos/Info.plist" and the README. Change all three together.
+        os: [macos-latest, macos-15, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -35,6 +36,9 @@ jobs:
       - name: Install the libraries for the window
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install fish for its test
+        if: runner.os == 'macOS'
+        run: brew install fish
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -43,3 +47,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
+      # The tests do not open a real window. This command ends when the window is open.
+      - name: Open the window
+        if: runner.os == 'macOS'
+        run: HILERA_DIR=$(mktemp -d) target/debug/hilera dashboard
