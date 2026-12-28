@@ -25,6 +25,14 @@ The names never change, so that the links always lead to the newest release:
 
 To find the newest version, read `tag_name` at `https://api.github.com/repos/fslzrr/hilera/releases/latest`.
 
+Installed apps use these things to update themselves. If you change one of them, older versions cannot install the new release:
+
+- the address of the repository, the form of the tag (`v1.2.3`) and the name of the DMG file
+- the name `Hilera.app` in the DMG file and the bundle ID `com.fslzrr.hilera`
+- the team ID `96LNKVKKG5` of the certificate. A new certificate of the same team works.
+
+The code for this is in `crates/hilera-app/src/update.rs` and `crates/hilera-app/src/update/macos.rs`.
+
 ## One time: the certificate and the secrets
 
 You need a paid membership of the Apple Developer Program. Only the account holder can create the certificate.

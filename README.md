@@ -27,13 +27,31 @@ The app must have the name "Hilera". If you select "Keep Both" in Finder, the ne
 
 An app with another `HILERA_DIR` does not change the link or the shell.
 
-If Hilera is already installed, the app in the DMG file does not replace it. To change the version by hand, quit Hilera and drag the app from the DMG file to the Applications folder. Jobs that run or wait continue with the old version.
+If Hilera is already installed, the app in the DMG file does not replace it. "Updates" tells you how the app installs a new version. Version 0.1.0 cannot do this, so you must replace it by hand one time. To change the version by hand, quit Hilera and drag the app from the DMG file to the Applications folder. Jobs that run or wait continue with the old version.
 
 To remove Hilera, delete the app, the link `~/.local/bin/hilera` and the line in the file of your shell. The folder `~/Library/Application Support/hilera` has the data of the queue.
 
 To compare the download with the checksum of the release, download `SHA256SUMS` from the [release page](https://github.com/fslzrr/hilera/releases/latest) to the same folder and run `shasum -a 256 -c SHA256SUMS`.
 
 On Linux, or to change the code, build Hilera from source. "Build from source" tells you how.
+
+## Updates
+
+If a newer release exists, the window shows a button, for example "Update to 1.2.0". When you click it, the app downloads the new version, installs it and opens it again. The command `hilera` then has the new version too. Jobs that run or wait continue with the old version and end normally.
+
+Before the app replaces itself, it makes sure that the new version has the certificate of the developer, that Apple notarized it and that it has the expected version. If a step fails, the window shows the reason, and the old version stays. This also occurs if you cannot change the folder of the app. The app never asks for a password.
+
+To find a new release, the app contacts `api.github.com` at its start and then one time per day. Without an answer, it tries again after one hour and shows no error. The request has no data about you or your jobs, but GitHub sees your IP address. The download comes from `github.com` and its file servers, and it starts only after your click.
+
+To turn this off, click "Updates: on" at the top of the window. The button then shows "Updates: off", and the app does not contact GitHub. You can also make the empty file `updates-off` in the data folder, which is `~/Library/Application Support/hilera` on macOS.
+
+In these cases, the app does not replace itself:
+
+- If Homebrew installed Hilera, the window shows the command for the update.
+- If you built Hilera from source, for example on Linux, the button opens the page of the release.
+- An app in another folder than `/Applications` or `~/Applications` and an app with another `HILERA_DIR` do not look for updates.
+
+The app uses the program `curl`. It does not use the proxy of the system settings. If your network needs a proxy, download the new version by hand.
 
 ## Use
 

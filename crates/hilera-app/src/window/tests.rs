@@ -215,6 +215,13 @@ fn the_window_draws_all_facts_and_the_details() {
         use crate::command::{Command, State};
         Command::set(State::Installed, cx);
     });
+    cx.update(|cx| {
+        use crate::update::{Owner, State, tests::release};
+        let error = "the download failed: Could not resolve host: github.com";
+        let state = State::Failed(release("9.10.0"), error.into());
+        let app = Owner::App("/no/folder/Hilera.app".into());
+        Updates::set(state, app, "/no/folder/updates-off".into(), cx);
+    });
     for id in ["job-0", "job-2", "job-11"] {
         let toggle = |cx: &mut gpui::App| window.update(cx, |this, _, cx| this.toggle(id, cx));
         cx.update(toggle).unwrap();
@@ -266,6 +273,54 @@ fn the_window_shows_the_new_command_until_the_user_closes_the_message() {
     cx.simulate_click(place, Modifiers::none());
     cx.run_until_parked();
     assert!(cx.debug_bounds("Close").is_none());
+}
+
+#[test]
+fn the_window_shows_the_update_and_its_errors() {
+    use crate::update::{Owner, State, Updates, tests::release};
+    let mut cx = TestAppContext::single();
+    let dir = tempfile::tempdir().unwrap();
+    let off = dir.path().join("updates-off");
+    let app = Owner::App("/no/folder/Hilera.app".into());
+    cx.update(|cx| {
+        Live::set(Snapshot::default(), cx);
+        start_cancels(cx);
+        Updates::set(State::Current, app, off.clone(), cx);
+    });
+    let (_, cx) = cx.add_window_view(MainWindow::new);
+    // The smallest window.
+    cx.simulate_resize(crate::MIN_SIZE);
+    let show = |cx: &mut VisualTestContext, state| {
+        cx.update(|_, cx| {
+            let updates = Updates::global(cx).unwrap();
+            updates.update(cx, |updates, cx| {
+                updates.state = state;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        ["update", "update-by-hand"].map(|button| cx.debug_bounds(button).is_some())
+    };
+    let new = release("99.10.20");
+    assert_eq!(show(cx, State::Current), [false, false]);
+    assert_eq!(show(cx, State::Downloads(new.clone(), 40)), [false, false]);
+    assert_eq!(show(cx, State::Installs(new.clone())), [false, false]);
+    assert_eq!(
+        show(cx, State::Failed(new.clone(), "no".into())),
+        [true, true]
+    );
+    let click = |cx: &mut VisualTestContext, button| {
+        let place = cx.debug_bounds(button).expect(button);
+        assert!(place.right() < crate::MIN_SIZE.width);
+        cx.simulate_click(place.center(), Modifiers::default());
+        cx.run_until_parked();
+    };
+    click(cx, "update-close");
+    assert!(cx.debug_bounds("update-by-hand").is_none());
+    assert!(cx.debug_bounds("update").is_some(), "the button stays");
+    click(cx, "update-switch");
+    assert!(off.exists());
+    assert!(cx.debug_bounds("update").is_none());
 }
 
 #[test]

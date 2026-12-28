@@ -147,7 +147,7 @@ fn copy(program: &Path, folders: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     result
 }
 
-fn run(command: &mut Command) -> io::Result<()> {
+pub(crate) fn run(command: &mut Command) -> io::Result<()> {
     let out = command.output()?;
     if out.status.success() {
         return Ok(());

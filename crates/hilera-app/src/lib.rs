@@ -7,6 +7,7 @@
 //! - `cancel` stops jobs.
 //! - `bundle` finds `Hilera.app` on macOS.
 //! - `command` adds the command `hilera` to the terminal on macOS.
+//! - `update` finds and installs a new release.
 //! - `instance` makes sure that a queue has one app at most.
 
 #[cfg(target_os = "macos")]
@@ -17,9 +18,10 @@ mod command;
 mod instance;
 mod live;
 mod tray;
+mod update;
 mod window;
 
-use std::{mem, panic, process};
+use std::{mem, panic, path::PathBuf, process};
 
 use futures::{StreamExt, channel::mpsc::unbounded};
 use gpui::{
@@ -32,6 +34,7 @@ use cancel::Cancels;
 use instance::Instance;
 use live::Live;
 use tray::Tray;
+use update::Updates;
 use window::MainWindow;
 
 const NAME: &str = "Hilera";
@@ -98,6 +101,7 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         panic::set_hook(usual);
         window::load_fonts(cx);
         Live::start(paths.clone(), cx);
+        Updates::start(&paths, cx);
         Cancels::start(paths, cx);
         #[cfg(target_os = "macos")]
         command::Command::set(command, cx);
@@ -162,6 +166,14 @@ fn quit(cx: &mut App) {
     // On macOS, the code after `run` does not run, so the icon must go now.
     Tray::remove(cx);
     cx.quit();
+}
+
+/// Ends the app and opens the new version at this path. GPUI opens it only after this process ended, so
+/// the lock of the queue is then free.
+fn restart(app: PathBuf, cx: &mut App) {
+    Tray::remove(cx);
+    cx.set_restart_path(app);
+    cx.restart();
 }
 
 fn set_commands(cx: &mut App) {
