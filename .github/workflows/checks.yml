@@ -36,15 +36,15 @@ jobs:
       - name: Install the libraries for the window
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
-      - name: Install fish for its test
-        if: runner.os == 'macOS'
-        run: brew install fish
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build
         run: cargo build --workspace --locked
+      - name: Install fish for its test
+        if: runner.os == 'macOS'
+        run: brew install fish
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
       # The tests do not open a real window. This command ends when the window is open.

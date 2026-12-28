@@ -8,10 +8,11 @@ use std::{
     io::{self, Write},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
+    process,
 };
 
 use gpui::{App, Context, Entity, Global, prelude::*};
-use hilera_core::{Paths, reason, sys};
+use hilera_core::{Paths, reason, say, sys};
 
 use crate::bundle::{self, PROGRAM};
 
@@ -37,6 +38,34 @@ pub enum State {
     /// The command is new, but the user must add its folder to `PATH`.
     OtherShell,
     Failed(String),
+}
+
+impl State {
+    pub(crate) fn message(&self) -> Option<String> {
+        Some(match self {
+            Self::Hidden => return None,
+            Self::WrongFolder => "This copy of Hilera is not the installed one. To use it, quit Hilera, drag this copy to the Applications folder and open it there.".into(),
+            Self::WrongName(name) => format!("This app has the name \"{name}\", so it cannot add the command \"hilera\". Quit Hilera and rename the app to \"Hilera\" in the Applications folder. If another Hilera is there, delete it first. Then open the app again."),
+            Self::Installed => "Hilera and the command \"hilera\" are installed. Open a new terminal to use the command.".into(),
+            Self::OtherShell => "The command \"hilera\" is in ~/.local/bin. Add this folder to the PATH of your shell to use the command.".into(),
+            Self::Failed(error) => format!("The command \"hilera\" is not ready: {error}"),
+        })
+    }
+
+    /// Shows the message if this copy of the app is the wrong one. Another copy already runs, and its
+    /// window does not know about this copy. This process ends, so it has no window.
+    pub(crate) fn alert(&self) {
+        if !matches!(self, Self::WrongFolder | Self::WrongName(_)) {
+            return;
+        }
+        let script =
+            "on run {theMessage}\nactivate\ndisplay alert \"Hilera\" message theMessage\nend run";
+        let mut alert = process::Command::new("/usr/bin/osascript");
+        alert.args(["-e", script]).args(self.message());
+        if let Err(error) = alert.spawn() {
+            say!("cannot show a message: {}", reason(&error));
+        }
+    }
 }
 
 pub struct Command {
@@ -173,7 +202,7 @@ fn add_line(file: &Path, line: &str) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs::File, os::unix::fs::PermissionsExt, process};
+    use std::{fs::File, os::unix::fs::PermissionsExt};
 
     struct Sample {
         _dir: tempfile::TempDir,

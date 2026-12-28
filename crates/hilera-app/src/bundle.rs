@@ -67,13 +67,17 @@ pub(crate) fn original(program: &Path) -> PathBuf {
         let mount = rustix::fs::statfs(program).ok()?;
         let bytes = mount.f_mntfromname.map(|byte| byte as u8);
         let app = CStr::from_bytes_until_nul(&bytes).ok()?.to_str().ok()?;
-        let inside = program.strip_prefix(app_of(program)?).ok()?;
-        Some(Path::new(app).join(inside))
+        in_app(program, app.as_ref())
     };
     is_hidden
         .then(find)
         .flatten()
         .unwrap_or_else(|| program.into())
+}
+
+/// The path of this program in another place of its bundle.
+fn in_app(program: &Path, app: &Path) -> Option<PathBuf> {
+    Some(app.join(program.strip_prefix(app_of(program)?).ok()?))
 }
 
 /// Tells if the bundle of this program is in one of these folders, with any name.
@@ -243,6 +247,16 @@ mod tests {
         for program in ["/src/target/release/hilera", "/a/b/Contents/MacOS/Hilera"] {
             assert!(!is_released(program.as_ref()), "{program}");
         }
+    }
+
+    #[test]
+    fn a_program_in_the_hidden_folder_has_its_real_path() {
+        // The paths that macOS 26 gives.
+        let hidden = "/private/var/folders/g8/x/T/AppTranslocation/BF32732A/d/Hilera 2.app";
+        let program = Path::new(hidden).join("Contents/MacOS/Hilera");
+        let real = in_app(&program, "/Applications/Hilera 2.app".as_ref()).unwrap();
+        let path = "/Applications/Hilera 2.app/Contents/MacOS/Hilera";
+        assert_eq!(real, Path::new(path));
     }
 
     #[test]

@@ -23,7 +23,7 @@ The app does these things at its start:
 - It makes the link `~/.local/bin/hilera`, which leads to the program in the app. A new version of the app is therefore also the new version of the command. If another program has this name, the app does not change it and shows a message.
 - It adds one line to `~/.zshenv`, or to the profile file of Bash. For fish, it makes the file `~/.config/fish/conf.d/hilera.fish`. The line adds `~/.local/bin` to `PATH` if it is not there, and it ends with "added by Hilera". For another shell, the window tells you one time to add the folder.
 
-The app must have the name "Hilera". If you select "Keep Both" in Finder, the new copy gets another name, for example "Hilera 2". This copy does not add the command, and its window tells you what to do.
+The app must have the name "Hilera". If you select "Keep Both" in Finder, the new copy gets another name, for example "Hilera 2". This copy does not add the command, and it shows a message that tells you what to do.
 
 An app with another `HILERA_DIR` does not change the link or the shell.
 
