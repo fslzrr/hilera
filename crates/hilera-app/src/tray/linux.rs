@@ -10,7 +10,7 @@ use std::{
 use hilera_core::say;
 use ksni::{MenuItem, OfflineReason, ToolTip, blocking::TrayMethods, menu::StandardItem};
 
-use super::{Event, Events, OPEN, PICTURE_SIZE, QUIT, picture};
+use super::{Event, Events, OPEN, PICTURE_SIZE, Pixel, QUIT, picture};
 
 /// The icon lives on its own thread, so that a slow panel cannot stop the window. The thread ends
 /// when this value is dropped.
@@ -99,11 +99,22 @@ impl ksni::Tray for Item {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let orange = |opacity| [opacity, 0xff, 0x6a, 0x2b];
+        // The colors of the app icon. The panel can be light or dark, so the picture has its own
+        // ground.
+        let (ground, posts, lane) = ([0x16, 0x18, 0x1b], [0xe6, 0xe7, 0xe9], [0x3c, 0xe7, 0xff]);
+        let color = |pixel: Pixel| {
+            let rest = 1.0 - pixel.posts - pixel.lane;
+            let mix = |n: usize| {
+                let [ground, posts, lane] =
+                    [ground, posts, lane].map(|color: [u8; 3]| f32::from(color[n]));
+                (ground * rest + posts * pixel.posts + lane * pixel.lane).round() as u8
+            };
+            [0xff, mix(0), mix(1), mix(2)]
+        };
         vec![ksni::Icon {
             width: PICTURE_SIZE as i32,
             height: PICTURE_SIZE as i32,
-            data: picture().into_iter().flat_map(orange).collect(),
+            data: picture().flat_map(color).collect(),
         }]
     }
 

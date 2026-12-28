@@ -143,9 +143,9 @@ xcodebuild test-without-building -scheme "<scheme>" -destination "id=<device ID>
 - `hilera`: the program that this Mac uses. It is not in git, and it needs no other file of this folder. "Build from source" tells you how.
 - `crates/hilera`: the command-line tool in Rust.
 - `crates/hilera-core`: the Rust library that the command-line tool and the app share.
-- `crates/hilera-app`: the window and the tray icon, with GPUI. Only the commands `hilera dashboard` and `hilera app` use it.
+- `crates/hilera-app`: the window and the tray icon, with GPUI. Only the commands `hilera dashboard` and `hilera app` use it. Its folder `fonts` has the two fonts of the window, Instrument Sans and Sometype Mono, with their licenses. The program contains these fonts.
 - `macos`: the icon and the other files of `Hilera.app`, with the script `make-app.sh` that makes this app and the script `make-dmg.sh` that makes the files of a release. If you change `Hilera.svg`, run `macos/make-icon.sh`. It needs `rsvg-convert`.
-- `about.toml` and `about.hbs`: the configuration of `cargo about`, which lists the licenses of the dependencies for a release.
+- `about.toml` and `about.hbs`: the configuration of `cargo about`, which lists the licenses of the dependencies for a release. The text of the font license is in `about.hbs`.
 - `RELEASING.md`: the steps to make a release.
 
 ## The window

@@ -23,8 +23,8 @@ use std::{mem, panic, process};
 
 use futures::{StreamExt, channel::mpsc::unbounded};
 use gpui::{
-    AnyWindowHandle, App, Bounds, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, Global, KeyBinding, Menu, MenuItem, Pixels, QuitMode, Size,
+    TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 use hilera_core::{Paths, reason, say, sys};
 
@@ -35,6 +35,9 @@ use tray::Tray;
 use window::MainWindow;
 
 const NAME: &str = "Hilera";
+
+/// The smallest size of the window.
+const MIN_SIZE: Size<Pixels> = size(px(900.), px(640.));
 
 actions!(hilera, [CloseWindow, Quit]);
 
@@ -91,6 +94,7 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
     }));
     app.run(move |cx| {
         panic::set_hook(usual);
+        window::load_fonts(cx);
         Live::start(paths.clone(), cx);
         Cancels::start(paths, cx);
         #[cfg(target_os = "macos")]
@@ -198,7 +202,7 @@ fn show_window(cx: &mut App) {
         // A smaller window has no space for the chart of the CPU use and the name of the active job. If the
         // window draws its own title bar on Linux, the bar takes 36 pixels from the list of
         // finished jobs.
-        window_min_size: Some(size(px(900.), px(640.))),
+        window_min_size: Some(MIN_SIZE),
         titlebar: Some(TitlebarOptions {
             title: Some(NAME.into()),
             ..Default::default()

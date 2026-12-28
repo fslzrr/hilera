@@ -76,11 +76,11 @@ impl RenderOnce for CopyButton {
             .text_size(px(12.))
             .text_center()
             .whitespace_nowrap()
-            .rounded(px(5.))
             .border_1()
-            .border_color(theme.line)
+            .border_color(theme.soft)
             .text_color(if is_copied { theme.ink } else { theme.soft })
-            .hover(|style| style.bg(theme.tint))
+            // The soft color is not readable on two tints, which a button of the active job has.
+            .hover(|style| style.bg(theme.tint).text_color(theme.ink))
             .focus_visible(|style| style.border_color(theme.signal))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));

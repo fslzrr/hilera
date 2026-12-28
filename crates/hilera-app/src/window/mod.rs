@@ -20,11 +20,11 @@ mod tests;
 mod theme;
 mod title_bar;
 
-use std::{collections::HashSet, process::Command, rc::Rc, time::Duration};
+use std::{collections::HashSet, rc::Rc, time::Duration};
 
 use gpui::{
-    App, Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment,
-    ListState, Pixels, Render, SharedString, Window, div, prelude::*, px,
+    Context, Div, FocusHandle, FontFeatures, FontWeight, IntoElement, ListAlignment, ListState,
+    Pixels, Render, SharedString, Window, div, prelude::*, px,
 };
 use hilera_core::{
     dashboard::{HEAVY_SPAN, JobView, Outside, Snapshot, duration},
@@ -34,13 +34,12 @@ use jiff::{Timestamp, tz::TimeZone};
 
 use crate::{CloseWindow, cancel::Cancels, live::Live};
 use copy::copy_button;
-use theme::{Theme, icon};
+pub use theme::load_fonts;
+use theme::{MONO, Theme, icon};
 
 pub struct MainWindow {
     /// The focus of the window itself. Without a focus, GPUI sends no keys to the window.
     focus: FocusHandle,
-    /// `None` is the system font of GPUI.
-    font: Option<SharedString>,
     /// The jobs whose details are visible.
     open: Rc<HashSet<String>>,
     /// The place of the mouse over the chart of the CPU use, from the left side of the window.
@@ -85,7 +84,6 @@ impl MainWindow {
             .detach();
         let mut this = Self {
             focus,
-            font: desktop_font(cx),
             open: Rc::default(),
             hover: None,
             day: Default::default(),
@@ -166,7 +164,7 @@ impl Render for MainWindow {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.ink)
-            .when_some(self.font.clone(), |this, font| this.font_family(font))
+            .font_family(theme::SANS)
             .text_size(px(14.))
             .line_height(px(19.))
             // All digits get the same width, so a clock does not move.
@@ -197,8 +195,8 @@ impl Render for MainWindow {
                     .flex()
                     .flex_grow(5.)
                     .flex_basis(px(0.))
-                    // The chart of the CPU use needs this. The list of finished jobs can be lower.
-                    .min_h(px(310.))
+                    // The chart of the CPU use needs this below a heading of two lines. The list of finished jobs can be lower.
+                    .min_h(px(330.))
                     .gap_3()
                     .child(
                         div()
@@ -216,19 +214,6 @@ impl Render for MainWindow {
             .child(self.history_card(&snapshot, theme, cx));
         frame.child(content)
     }
-}
-
-/// The font of the desktop on Linux. GPUI uses "IBM Plex Sans" there. Without that font, it takes
-/// another one and then shows no bold text.
-fn desktop_font(cx: &App) -> Option<SharedString> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let mut command = Command::new("fc-match");
-    command.args(["-f", "%{family[0]}", "system-ui"]);
-    let font = String::from_utf8(command.output().ok()?.stdout).ok()?;
-    let is_known = cx.text_system().all_font_names().contains(&font);
-    is_known.then(|| font.into())
 }
 
 fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
@@ -264,7 +249,6 @@ fn warning(text: String, theme: Theme) -> Div {
     div()
         .px_3()
         .py_2()
-        .rounded_lg()
         .border_1()
         .border_color(theme.warning)
         .text_color(theme.warning)
@@ -281,11 +265,13 @@ fn card(theme: Theme) -> Div {
         .bg(theme.surface)
         .border_1()
         .border_color(theme.line)
-        .rounded(px(14.))
 }
 
 fn heading(text: impl Into<SharedString>) -> Div {
-    div().font_weight(FontWeight::BOLD).child(text.into())
+    div()
+        .font_family(MONO)
+        .font_weight(FontWeight::BOLD)
+        .child(text.into())
 }
 
 /// The icon and the name of the type of a job.
@@ -304,7 +290,6 @@ fn tag(job: &JobView, theme: Theme) -> Div {
                 .items_center()
                 .justify_center()
                 .size(px(24.))
-                .rounded(px(7.))
                 .bg(theme.job_type(job_type))
                 .child(icon(job_type).text_color(theme.on_color)),
         )
@@ -359,7 +344,14 @@ fn details(job: &JobView, extra: Option<(&'static str, String)>, theme: Theme) -
                                 .child(name),
                         )
                         // GPUI cannot show a line end in some texts, and a command can have them.
-                        .child(div().min_w_0().child(text.replace('\n', " ")))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(exact.is_some(), |this| {
+                                    this.font_family(MONO).font_weight(FontWeight::MEDIUM)
+                                })
+                                .child(text.replace('\n', " ")),
+                        )
                         .children(exact.map(|exact| copy_button(name, exact, job, theme)))
                 }),
         )

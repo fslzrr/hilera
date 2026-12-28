@@ -7,7 +7,7 @@ use super::{
     MainWindow, card, details, gigabytes, heading, length,
     queue::{job_button, one_line},
     tag,
-    theme::Theme,
+    theme::{MONO, Theme},
     time_text,
 };
 
@@ -84,7 +84,15 @@ fn used(job: &JobView) -> Option<(&'static str, String)> {
 fn cells(row: impl ParentElement + IntoElement, job: &JobView, theme: Theme) -> impl IntoElement {
     let outcome = job.outcome();
     let last = job.ended.map_or(job.queued, |end| end.time);
-    let time = |text: String| div().flex_none().w(TIME).text_size(px(13.)).child(text);
+    let time = |text: String| {
+        div()
+            .flex_none()
+            .w(TIME)
+            .font_family(MONO)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(13.))
+            .child(text)
+    };
     row.child(tag(job, theme))
         .child(
             div()

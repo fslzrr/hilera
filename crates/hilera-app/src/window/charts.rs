@@ -3,8 +3,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    App, Bounds, Context, Div, FontWeight, Hsla, PathBuilder, Pixels, Point, TextAlign, TextRun,
-    TransformationMatrix, Window, canvas, div, fill, point, prelude::*, px, quad, size,
+    App, Bounds, Context, Div, Font, FontWeight, Hsla, PathBuilder, Pixels, Point, TextAlign,
+    TextRun, TransformationMatrix, Window, canvas, div, fill, point, prelude::*, px, quad, size,
 };
 use hilera_core::dashboard::{
     COMPUTER_SPAN, ComputerPoint, JobType, Run, Snapshot, describe_computer, duration,
@@ -13,7 +13,7 @@ use hilera_core::dashboard::{
 use super::{
     MainWindow, card, heading,
     queue::one_line,
-    theme::{CROSS, Theme, icon_data},
+    theme::{CROSS, MONO, Theme, icon_data},
     time_of_day,
 };
 
@@ -81,7 +81,7 @@ impl MainWindow {
                     .justify_between()
                     .gap_x_3()
                     .pb_2()
-                    .child(heading(state))
+                    .child(heading(state).max_w_full())
                     .child(
                         div()
                             .text_size(px(13.))
@@ -138,11 +138,9 @@ impl MainWindow {
                 .max_w_full()
                 .px_3()
                 .py_2()
-                .rounded_lg()
                 .border_1()
                 .border_color(theme.line)
                 .bg(theme.background)
-                .shadow_md()
                 .text_size(px(13.))
                 .child(one_line(&text))
         });
@@ -151,7 +149,7 @@ impl MainWindow {
         let strip = canvas(
             move |bounds, _, _| place.set(bounds),
             move |bounds, (), window, _| {
-                window.paint_quad(fill(bounds, theme.background).corner_radii(px(6.)));
+                window.paint_quad(fill(bounds, theme.background));
                 for bar in &bars {
                     let place = |time: f64| ((time - from) / HALF_DAY).clamp(0.0, 1.0) as f32;
                     let width = bounds.size.width;
@@ -317,7 +315,10 @@ impl CpuChart {
         }
 
         let mut text = |text: String, at: Point<Pixels>, align| {
-            paint_text(text, at, align, false, theme.soft, window, cx);
+            let mut font = window.text_style().font();
+            font.family = MONO.into();
+            font.weight = FontWeight::MEDIUM;
+            paint_text(text, bounds, at, align, font, theme.soft, window, cx);
         };
         let middle = px(8.);
         if let Some(last) = self.points.last() {
@@ -352,27 +353,31 @@ impl CpuChart {
                 (dot.x + px(8.), TextAlign::Left)
             };
             let text = self.hover_text(nearest);
+            // This sentence can be as wide as the chart, so it has the narrower font.
+            let mut font = window.text_style().font();
+            font.weight = FontWeight::BOLD;
             paint_text(
                 text,
+                bounds,
                 // Above the line of all cores.
                 point(at, bounds.top()),
                 align,
-                true,
+                font,
                 theme.ink,
                 window,
                 cx,
             );
         }
         let place = Bounds::centered_at(dot, size(px(10.), px(10.)));
-        let circle = quad(
+        let mark = quad(
             place,
-            px(5.),
+            px(0.),
             theme.signal,
             px(2.),
             theme.surface,
             Default::default(),
         );
-        window.paint_quad(circle);
+        window.paint_quad(mark);
     }
 
     /// The time, the busy cores and the jobs at a point.
@@ -421,7 +426,6 @@ fn paint_curve(curve: &[Point<Pixels>], bottom: Pixels, theme: Theme, window: &m
 
 fn paint_job(bar: &Bar, place: Bounds<Pixels>, theme: Theme, window: &mut Window, cx: &App) {
     let color = theme.job_type(bar.job_type);
-    let radius = px(5.).min(place.size.width / 2.);
     let (fill, border, icon) = if bar.is_bad {
         (theme.surface, px(2.), theme.warning)
     } else {
@@ -429,7 +433,7 @@ fn paint_job(bar: &Bar, place: Bounds<Pixels>, theme: Theme, window: &mut Window
     };
     let shape = quad(
         place,
-        radius,
+        px(0.),
         fill,
         border,
         theme.warning,
@@ -449,19 +453,18 @@ fn paint_job(bar: &Bar, place: Bounds<Pixels>, theme: Theme, window: &mut Window
     }
 }
 
+/// Paints one line. The text moves if it does not fit into `bounds` at its place.
+#[allow(clippy::too_many_arguments)]
 fn paint_text(
     text: String,
+    bounds: Bounds<Pixels>,
     at: Point<Pixels>,
     align: TextAlign,
-    is_bold: bool,
+    font: Font,
     color: Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut font = window.text_style().font();
-    if is_bold {
-        font.weight = FontWeight::BOLD;
-    }
     let run = TextRun {
         len: text.len(),
         font,
@@ -477,6 +480,7 @@ fn paint_text(
         TextAlign::Right => at.x - line.width,
         _ => at.x,
     };
+    let left = left.min(bounds.right() - line.width).max(bounds.left());
     let _ = line.paint(
         point(left, at.y),
         px(16.),

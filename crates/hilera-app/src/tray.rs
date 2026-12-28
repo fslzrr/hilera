@@ -152,22 +152,47 @@ fn short(name: &str) -> String {
     format!("{}…", start.trim_end())
 }
 
-/// The picture of the icon, a queue: one long bar and two short ones. The result has the opacity
-/// of each pixel, from 0 to 255, line by line.
-fn picture() -> Vec<u8> {
-    let bars = [(6..11, 3..29), (14..19, 3..22), (22..27, 3..22)];
-    let is_on = |x, y| {
-        bars.iter()
-            .any(|(rows, columns)| rows.contains(&y) && columns.contains(&x))
-    };
-    (0..PICTURE_SIZE)
-        .flat_map(|y| (0..PICTURE_SIZE).map(move |x| (x, y)))
-        .map(|(x, y)| if is_on(x, y) { 255 } else { 0 })
-        .collect()
+/// How much of a pixel the mark covers, from 0 to 1.
+struct Pixel {
+    posts: f32,
+    lane: f32,
 }
 
-/// The width and the height of the picture.
-const PICTURE_SIZE: usize = 32;
+/// The picture of the icon, line by line: the "H" of the app icon with thinner lines. Two posts
+/// stand beside a lane, which goes up at 45 degrees in the middle.
+fn picture() -> impl Iterator<Item = Pixel> {
+    /// Each pixel has this number of samples in each direction, for smooth 45-degree edges.
+    const SAMPLES: usize = 4;
+    let size = PICTURE_SIZE as f32;
+    // The height of the 45-degree part of the lane. The lane itself is 5 pixels wide.
+    let half = 5.0 * std::f32::consts::SQRT_2 / 2.0;
+    let is_post = move |x: f32, y: f32| {
+        (3.0..33.0).contains(&y) && ((3.0..8.0).contains(&x) || (28.0..33.0).contains(&x))
+    };
+    let is_lane = move |x: f32, y: f32| {
+        let middle = size - x;
+        let top = (middle - half).clamp(12.0, 19.0);
+        let bottom = (middle + half).clamp(17.0, 24.0);
+        (8.0..28.0).contains(&x) && (top..bottom).contains(&y)
+    };
+    let share = |x: usize, y: usize, is_on: &dyn Fn(f32, f32) -> bool| {
+        let at = |pixel: usize, n: usize| pixel as f32 + (n as f32 + 0.5) / SAMPLES as f32;
+        let samples =
+            (0..SAMPLES * SAMPLES).filter(|n| is_on(at(x, n % SAMPLES), at(y, n / SAMPLES)));
+        samples.count() as f32 / (SAMPLES * SAMPLES) as f32
+    };
+    (0..PICTURE_SIZE * PICTURE_SIZE).map(move |n| {
+        let (x, y) = (n % PICTURE_SIZE, n / PICTURE_SIZE);
+        Pixel {
+            posts: share(x, y, &is_post),
+            lane: share(x, y, &is_lane),
+        }
+    })
+}
+
+/// The width and the height of the picture. The menu bar shows it 18 points high, so each pixel of
+/// the picture is one pixel of a Retina display.
+const PICTURE_SIZE: usize = 36;
 
 #[cfg(test)]
 mod tests {
@@ -255,6 +280,16 @@ mod tests {
             lines(Some(&old), Some("no"), 0.0),
             ["Cannot read the queue"]
         );
+    }
+
+    #[test]
+    fn the_picture_is_the_same_upside_down() {
+        let pixels: Vec<_> = picture().map(|pixel| (pixel.posts, pixel.lane)).collect();
+        assert_eq!(pixels.len(), PICTURE_SIZE * PICTURE_SIZE);
+        assert!(pixels.iter().eq(pixels.iter().rev()));
+        // Two posts with 5 x 30 pixels.
+        assert_eq!(pixels.iter().map(|(post, _)| post).sum::<f32>(), 300.0);
+        assert!(pixels.iter().all(|(post, lane)| post + lane <= 1.0));
     }
 
     #[test]

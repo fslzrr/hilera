@@ -162,7 +162,6 @@ impl RenderOnce for Button {
             .flex_none()
             .px_3()
             .py_1()
-            .rounded(px(6.))
             .border_1()
             .border_color(self.color.unwrap_or(theme.soft))
             .when_some(self.color, |this, color| this.text_color(color))
