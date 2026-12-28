@@ -1,4 +1,4 @@
-//! The colors, the fonts and the icons. Corners are square, and lines are 1 pixel wide.
+//! The colors, the fonts and the icons. Corners are square.
 
 use gpui::{App, Hsla, Svg, Window, WindowAppearance, prelude::*, px, rgb, rgba, svg};
 use hilera_core::{dashboard::JobType, say};
@@ -112,6 +112,10 @@ macro_rules! icon {
 /// The icon of a job that failed.
 pub const CROSS: &[u8] = icon!("M6 6l12 12M18 6L6 18");
 
+/// The mark of an active job.
+pub const TRIANGLE: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 2l19 10L3 22z"/></svg>"#;
+
 /// The icon of a type as an SVG file.
 pub fn icon_data(job_type: JobType) -> &'static [u8] {
     match job_type {
@@ -172,6 +176,9 @@ mod tests {
                     );
                 }
             }
+            // A button on the active job, with the mouse over it.
+            let hover = active.blend(theme.tint);
+            assert!(contrast(theme.ink, hover) >= 4.5);
             for job_type in [
                 JobType::Release,
                 JobType::Art,

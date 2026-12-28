@@ -43,7 +43,7 @@ impl Icon {
             let opacity = (pixel.posts + pixel.lane) * 255.0;
             [0, 0, 0, opacity.round() as u8]
         });
-        let picture = tray_icon::Icon::from_rgba(pixels.collect(), size, size)
+        let picture = tray_icon::Icon::from_rgba_with_scale(pixels.collect(), size, size, 2.0)
             .expect("the picture has the right size");
         let icon = TrayIconBuilder::new()
             .with_id("hilera")

@@ -1,14 +1,14 @@
 //! The card with the active jobs and the waiting jobs.
 
 use gpui::{
-    Context, Div, FontWeight, IntoElement, Role, SharedString, Stateful, Window, div, prelude::*,
-    px, relative,
+    Context, Div, FontWeight, IntoElement, Role, SharedString, Stateful, Svg, Window, div,
+    prelude::*, px, relative, svg,
 };
 use hilera_core::dashboard::{Active, JobView, Snapshot, clock, duration};
 
 use super::{
     MainWindow, card, details, gigabytes, heading, tag,
-    theme::{MONO, Theme},
+    theme::{MONO, TRIANGLE, Theme},
 };
 
 impl MainWindow {
@@ -105,9 +105,9 @@ impl MainWindow {
             .py_3()
             .bg(theme.tint)
             .when(active.is_beside, |this| {
-                this.border_t_1().border_color(theme.line)
+                this.border_t_1().border_color(theme.ink.opacity(0.25))
             })
-            .child(self.button("▶", theme.signal, job, time, true, theme, cx))
+            .child(self.button(active_mark(theme), theme.signal, job, time, true, theme, cx))
             .children(bar)
             .children((!active.steps.is_empty()).then(|| steps(active, now, theme)))
             .when(is_open, |this| this.child(details(job, usage, theme)))
@@ -162,7 +162,7 @@ impl MainWindow {
     #[allow(clippy::too_many_arguments)]
     fn button(
         &self,
-        mark: impl Into<SharedString>,
+        mark: impl IntoElement,
         mark_color: gpui::Hsla,
         job: &JobView,
         time: Div,
@@ -184,7 +184,7 @@ impl MainWindow {
                     .text_size(px(17.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(mark_color)
-                    .child(mark.into()),
+                    .child(mark),
             )
             .child(tag(job, theme))
             .child(
@@ -211,6 +211,12 @@ impl MainWindow {
             )
             .child(time)
     }
+}
+
+/// The mark of an active job. It is not the character "▶": the fonts do not have it, and Linux can
+/// then show an emoji with its own color.
+fn active_mark(theme: Theme) -> Svg {
+    svg().data(TRIANGLE).size(px(12.)).text_color(theme.signal)
 }
 
 /// A line that a click or the keyboard can open.

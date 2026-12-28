@@ -141,7 +141,6 @@ impl MainWindow {
                 .border_1()
                 .border_color(theme.line)
                 .bg(theme.background)
-                .shadow_md()
                 .text_size(px(13.))
                 .child(one_line(&text))
         });
@@ -319,7 +318,7 @@ impl CpuChart {
             let mut font = window.text_style().font();
             font.family = MONO.into();
             font.weight = FontWeight::MEDIUM;
-            paint_text(text, at, align, font, theme.soft, window, cx);
+            paint_text(text, bounds, at, align, font, theme.soft, window, cx);
         };
         let middle = px(8.);
         if let Some(last) = self.points.last() {
@@ -359,6 +358,7 @@ impl CpuChart {
             font.weight = FontWeight::BOLD;
             paint_text(
                 text,
+                bounds,
                 // Above the line of all cores.
                 point(at, bounds.top()),
                 align,
@@ -453,8 +453,11 @@ fn paint_job(bar: &Bar, place: Bounds<Pixels>, theme: Theme, window: &mut Window
     }
 }
 
+/// Paints one line. The text moves if it does not fit into `bounds` at its place.
+#[allow(clippy::too_many_arguments)]
 fn paint_text(
     text: String,
+    bounds: Bounds<Pixels>,
     at: Point<Pixels>,
     align: TextAlign,
     font: Font,
@@ -477,6 +480,7 @@ fn paint_text(
         TextAlign::Right => at.x - line.width,
         _ => at.x,
     };
+    let left = left.min(bounds.right() - line.width).max(bounds.left());
     let _ = line.paint(
         point(left, at.y),
         px(16.),
