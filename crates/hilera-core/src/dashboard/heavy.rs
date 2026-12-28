@@ -387,7 +387,7 @@ mod tests {
         // The command ended, and the agent reads its exit code only later.
         measure(&mut meter, 35.0, &[(5, 1, 5, 0.0, 0.0)], &[], &[]);
         measure(&mut meter, 40.0, &[(5, 1, 5, 0.0, 1050.0)], &[], &[]);
-        // The limit is very low, because no command can show more than all cores.
+        // One measurement of 5 seconds adds 1.7 cores at most, so the usual limit would hide an error.
         assert_eq!(meter.heavy(0.1), []);
     }
 

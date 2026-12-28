@@ -181,7 +181,15 @@ impl Meter {
     }
 
     pub fn measure(&mut self) {
-        self.add(&sys::tasks(), sys::task_use, sys::arguments);
+        // This needs the arguments only to find simulators, and Linux has none.
+        let arguments = |pid| {
+            if cfg!(target_os = "linux") {
+                None
+            } else {
+                sys::arguments(pid)
+            }
+        };
+        self.add(&sys::tasks(), sys::task_use, arguments);
     }
 
     /// The processes of the job at the last measurement, with its simulators.
