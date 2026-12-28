@@ -2521,6 +2521,7 @@ dependencies = [
  "jiff 1.1.1",
  "ksni",
  "notify",
+ "rustix",
  "tempfile",
  "tray-icon",
  "zbus 5.19.0",

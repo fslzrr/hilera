@@ -73,6 +73,8 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
     let command = command::install_here(&paths);
     // This comes before the search for a display, because the app that runs has one.
     let Some(instance) = Instance::claim(&paths.dir)? else {
+        #[cfg(target_os = "macos")]
+        command.alert();
         return Ok(());
     };
     // Without a display, GPUI runs but shows nothing.
