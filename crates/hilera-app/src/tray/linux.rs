@@ -99,11 +99,15 @@ impl ksni::Tray for Item {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let orange = |opacity| [opacity, 0xff, 0x6a, 0x2b];
+        // The panel can be light or dark, so the picture has its own ground.
+        let color = |opacity| match opacity {
+            0 => [0xff, 0x16, 0x18, 0x1b],
+            _ => [0xff, 0x3c, 0xe7, 0xff],
+        };
         vec![ksni::Icon {
             width: PICTURE_SIZE as i32,
             height: PICTURE_SIZE as i32,
-            data: picture().into_iter().flat_map(orange).collect(),
+            data: picture().into_iter().flat_map(color).collect(),
         }]
     }
 

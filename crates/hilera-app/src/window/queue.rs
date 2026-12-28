@@ -6,7 +6,10 @@ use gpui::{
 };
 use hilera_core::dashboard::{Active, JobView, Snapshot, clock, duration};
 
-use super::{MainWindow, card, details, gigabytes, heading, tag, theme::Theme};
+use super::{
+    MainWindow, card, details, gigabytes, heading, tag,
+    theme::{MONO, Theme},
+};
 
 impl MainWindow {
     pub(super) fn queue_card(
@@ -67,9 +70,10 @@ impl MainWindow {
             .font_weight(FontWeight::SEMIBOLD)
             .child(
                 div()
+                    .font_family(MONO)
                     .text_size(px(32.))
                     .line_height(px(36.))
-                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(theme.signal)
                     .child(clock(ran)),
             )
@@ -79,15 +83,8 @@ impl MainWindow {
             div()
                 .mt_2()
                 .h(px(8.))
-                .rounded(px(4.))
                 .bg(theme.signal.opacity(0.28))
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(part))
-                        .rounded(px(4.))
-                        .bg(theme.signal),
-                )
+                .child(div().h_full().w(relative(part)).bg(theme.signal))
         });
         let usage = active.usage.map(|usage| {
             let (cpu, memory) = (usage.cpu.round(), gigabytes(usage.memory));
@@ -141,7 +138,8 @@ impl MainWindow {
             .text_color(theme.soft)
             .child(
                 div()
-                    .text_size(px(17.))
+                    .font_family(MONO)
+                    .text_size(px(16.))
                     .line_height(px(22.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.ink)
@@ -182,8 +180,9 @@ impl MainWindow {
                     // The number of a waiting job can have more than one digit.
                     .min_w(px(28.))
                     .whitespace_nowrap()
+                    .font_family(MONO)
                     .text_size(px(17.))
-                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_color(mark_color)
                     .child(mark.into()),
             )
@@ -225,7 +224,6 @@ pub(super) fn job_button(job: &JobView, theme: Theme) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap_3()
-        .rounded(px(6.))
         .border_2()
         .border_color(gpui::transparent_black())
         .focus_visible(|style| style.border_color(theme.signal))
@@ -250,10 +248,9 @@ fn no_active_job(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
         .py_3()
         .bg(theme.tint)
         .child(
-            div()
+            heading("The computer is free")
                 .text_size(px(17.))
-                .font_weight(FontWeight::BOLD)
-                .child("The computer is free"),
+                .line_height(px(21.)),
         )
         .child(div().text_size(px(13.)).text_color(theme.soft).child(text))
 }
@@ -274,14 +271,15 @@ fn steps(active: &Active, now: f64, theme: Theme) -> Div {
             };
             div()
                 .px_2()
-                .rounded_full()
                 .border_1()
+                .font_family(MONO)
+                .font_weight(FontWeight::MEDIUM)
                 .text_size(px(12.))
                 .border_color(theme.ink.opacity(0.25))
                 .when(end.is_none(), |this| {
                     this.border_color(theme.signal)
                         .text_color(theme.signal)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                 })
                 .child(format!("{} {time}", step.name))
         }))

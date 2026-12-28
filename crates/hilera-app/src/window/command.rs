@@ -1,6 +1,6 @@
 //! What the user must know about the installation of the app and its command.
 
-use gpui::{App, Div, FontWeight, IntoElement, Role, div, prelude::*, px};
+use gpui::{App, Div, FontWeight, IntoElement, Role, div, prelude::*};
 
 use super::theme::Theme;
 use crate::command::{Command, State};
@@ -33,7 +33,6 @@ pub(super) fn notice(theme: Theme, cx: &App) -> Option<Div> {
             .gap_2()
             .px_3()
             .py_2()
-            .rounded_lg()
             .border_1()
             .border_color(theme.line)
             .bg(theme.surface)
@@ -55,7 +54,6 @@ fn close_button(theme: Theme) -> impl IntoElement {
         .flex_none()
         .px_3()
         .py_1()
-        .rounded(px(6.))
         .border_1()
         .border_color(theme.soft)
         .text_color(theme.ink)

@@ -7,11 +7,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    App, Decorations, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    Window, canvas, div, prelude::*, px, svg, transparent_black,
+    App, Decorations, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, Window,
+    canvas, div, prelude::*, px, svg, transparent_black,
 };
 
-use super::theme::{CROSS, Theme};
+use super::{
+    heading,
+    theme::{CROSS, Theme},
+};
 use crate::NAME;
 
 /// How far the mouse moves with the button down before the window moves. GPUI allows the same
@@ -77,7 +80,6 @@ pub(super) fn title_bar(theme: Theme, window: &mut Window, cx: &mut App) -> impl
         .items_center()
         .justify_center()
         .size(px(24.))
-        .rounded_full()
         .border_1()
         .border_color(transparent_black())
         .focus_visible(|style| style.border_color(theme.signal))
@@ -110,7 +112,7 @@ pub(super) fn title_bar(theme: Theme, window: &mut Window, cx: &mut App) -> impl
         .on_mouse_down(MouseButton::Right, |event, window, _| {
             window.show_window_menu(event.position);
         })
-        .child(div().font_weight(FontWeight::BOLD).child(NAME))
+        .child(heading(NAME))
         .child(close)
         .child(drag)
 }

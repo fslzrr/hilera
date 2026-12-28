@@ -4,7 +4,7 @@
 use std::{env, sync::Arc};
 
 use gpui::{
-    HeadlessAppContext, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    App, HeadlessAppContext, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Point, TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 use hilera_core::{
@@ -15,6 +15,8 @@ use hilera_core::{
 
 use super::*;
 use crate::cancel::State;
+
+mod page;
 
 pub(super) fn job(id: usize, name: &str) -> JobView {
     JobView {
@@ -170,12 +172,21 @@ fn start_cancels(cx: &mut App) {
 }
 
 fn open(snapshot: Snapshot) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
+    open_with(snapshot, size(px(1180.), px(860.)))
+}
+
+fn open_with(
+    snapshot: Snapshot,
+    size: gpui::Size<gpui::Pixels>,
+) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
     // The platform of GPUI has a text system too, but on macOS it works only on the main thread.
     #[cfg(target_os = "macos")]
     let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
     #[cfg(not(target_os = "macos"))]
     let text_system = Arc::new(gpui::NoopTextSystem::new());
-    let has_picture = env::var_os("HILERA_PICTURE").is_some();
+    let has_picture = ["HILERA_PICTURE", "HILERA_PAGE_PICTURES"]
+        .iter()
+        .any(|name| env::var_os(name).is_some());
     let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), move || {
         // A computer without a graphics card can run the tests too.
         if has_picture {
@@ -185,13 +196,12 @@ fn open(snapshot: Snapshot) -> (HeadlessAppContext, WindowHandle<MainWindow>) {
         }
     });
     cx.update(|cx| {
+        load_fonts(cx);
         Live::set(snapshot, cx);
         start_cancels(cx);
     });
     let window = cx
-        .open_window(size(px(1180.), px(860.)), |window, cx| {
-            cx.new(|cx| MainWindow::new(window, cx))
-        })
+        .open_window(size, |window, cx| cx.new(|cx| MainWindow::new(window, cx)))
         .unwrap();
     cx.run_until_parked();
     (cx, window)
