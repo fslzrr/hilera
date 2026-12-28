@@ -1,6 +1,7 @@
 //! The content of the main window.
 //!
 //! - `queue`: the active jobs and the waiting jobs
+//! - `command`: what the user must know about the installation on macOS
 //! - `cancel`: the button that cancels a job
 //! - `copy`: the buttons that copy a fact of a job
 //! - `charts`: the CPU use of the last 30 minutes and the jobs of the last 12 hours
@@ -9,6 +10,8 @@
 
 mod cancel;
 mod charts;
+#[cfg(target_os = "macos")]
+mod command;
 mod copy;
 mod history;
 mod queue;
@@ -59,6 +62,10 @@ impl MainWindow {
         .detach();
         cx.observe(&Cancels::global(cx), |_, _, cx| cx.notify())
             .detach();
+        #[cfg(target_os = "macos")]
+        if let Some(command) = crate::command::Command::global(cx) {
+            cx.observe(&command, |_, _, cx| cx.notify()).detach();
+        }
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         // The clocks run each second, also when the queue does not change.
@@ -173,6 +180,8 @@ impl Render for MainWindow {
             .gap_3()
             .p_4()
             .children(error.map(|error| warning(format!("Cannot read the queue: {error}"), theme)));
+        #[cfg(target_os = "macos")]
+        let content = content.children(command::notice(theme, cx));
         let Some(snapshot) = snapshot else {
             return frame.child(content.child(div().text_color(theme.soft).child("Loading…")));
         };
@@ -231,7 +240,12 @@ fn summary(snapshot: &Snapshot, now: f64, theme: Theme) -> Div {
         let free = free.map(|free| format!(", free at about {}", time_of_day(now + free)));
         format!("{waiting} waiting{}", free.unwrap_or_default())
     };
-    div().text_color(theme.soft).child(text)
+    div()
+        .flex()
+        .justify_between()
+        .text_color(theme.soft)
+        .child(text)
+        .child(concat!("Version ", env!("CARGO_PKG_VERSION")))
 }
 
 fn outside(work: &Outside, theme: Theme) -> Div {

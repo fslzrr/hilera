@@ -19,6 +19,10 @@ fn main() -> ExitCode {
         args.push("app".into());
     }
     let code = match args.as_slice() {
+        [only] if only == "--version" => {
+            let _ = writeln!(io::stdout(), "hilera {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         [only] if only == "status" => status(&queue).map(|()| 0),
         [only] if only == "dashboard" => Ok(dashboard(&queue.paths)),
         [only] if only == "app" => Ok(app(queue.paths, false)),
@@ -63,7 +67,7 @@ fn is_opened_by_macos() -> bool {
 fn wrong_use() -> u8 {
     let _ = writeln!(
         io::stderr(),
-        "Use: hilera [--low] [--short | --exclusive] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard  |  hilera app"
+        "Use: hilera [--low] [--short | --exclusive] \"<job>\" <command> [arguments]  |  hilera status  |  hilera cancel <job or process number>  |  hilera dashboard  |  hilera app  |  hilera --version"
     );
     2
 }
@@ -159,6 +163,13 @@ fn dashboard(paths: &Paths) -> u8 {
 /// Runs the app until the user quits it. This is the only command that starts GPUI.
 #[cfg(feature = "app")]
 fn app(paths: Paths, in_background: bool) -> u8 {
+    #[cfg(target_os = "macos")]
+    match hilera_app::bundle::install() {
+        Ok(true) => return 0,
+        Ok(false) => {}
+        // The app also works from the DMG file, and its window tells what to do.
+        Err(error) => say!("{error}"),
+    }
     // The Dock then shows the name and the icon of `Hilera.app`.
     #[cfg(target_os = "macos")]
     if let Some(program) = hilera_app::bundle::program(&paths) {

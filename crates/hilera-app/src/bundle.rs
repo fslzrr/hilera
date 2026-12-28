@@ -1,18 +1,20 @@
-//! `Hilera.app`, which `macos/make-app.sh` makes. Its program is a link to the installed program.
+//! `Hilera.app`, which `macos/make-app.sh` makes. The app of a release contains the program, and the
+//! command `hilera` is a link to it. The app of a developer has a link to the program.
 //!
 //! macOS shows the name and the icon of the bundle in the Dock in two cases: if macOS itself opened
-//! the bundle, or if a process started the program through the link in the bundle.
+//! the bundle, or if a process started the program through its path in the bundle.
 
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
+    process::{self, Command},
 };
 
-use hilera_core::Paths;
+use hilera_core::{Paths, reason};
 
 /// The same text is in `macos/Info.plist`.
 const ID: &str = "com.fslzrr.hilera";
-const PROGRAM: &str = "Hilera.app/Contents/MacOS/Hilera";
+pub(crate) const PROGRAM: &str = "Hilera.app/Contents/MacOS/Hilera";
 
 /// Tells if macOS started this process because the user opened the bundle. macOS then gives no
 /// arguments. It also replaces the link by its target, so the path of the program does not help.
@@ -28,11 +30,80 @@ pub fn program(paths: &Paths) -> Option<PathBuf> {
     if is_opened() || !paths.is_default_queue() {
         return None;
     }
-    let folders = [
-        env::home_dir()?.join("Applications"),
-        "/Applications".into(),
-    ];
-    find(&env::current_exe().ok()?, &folders)
+    find(&env::current_exe().ok()?, &folders())
+}
+
+/// The folders for apps.
+pub(crate) fn folders() -> [PathBuf; 2] {
+    let home = env::home_dir().unwrap_or_default();
+    ["/Applications".into(), home.join("Applications")]
+}
+
+/// The program of this process, if the bundle contains it. This is the app of a release.
+pub(crate) fn released_program() -> Option<PathBuf> {
+    let program = fs::canonicalize(env::current_exe().ok()?).ok()?;
+    program.ends_with(PROGRAM).then_some(program)
+}
+
+/// If the user opens the app in the DMG file, this copies the app to a folder for apps and opens the
+/// copy. It returns true if this process must end. If the user already has an app, this changes
+/// nothing, because the DMG file can have an older version.
+pub fn install() -> Result<bool, String> {
+    let Some(program) = released_program().filter(|_| is_opened()) else {
+        return Ok(false);
+    };
+    let text = |error: io::Error| format!("cannot install Hilera.app: {}", reason(&error));
+    let Some(app) = copy(&program, &folders()).map_err(text)? else {
+        return Ok(false);
+    };
+    // Without "-n", macOS shows this process again, because it has the same bundle ID.
+    let mut open = Command::new("/usr/bin/open");
+    run(open.arg("-n").arg(app)).map_err(text)?;
+    Ok(true)
+}
+
+/// Copies the bundle of this program to the first folder that this user can change. It returns
+/// `None` if one of the folders already has an app.
+fn copy(program: &Path, folders: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    let app = |folder: &PathBuf| folder.join("Hilera.app");
+    if folders
+        .iter()
+        .any(|folder| fs::symlink_metadata(app(folder)).is_ok())
+    {
+        return Ok(None);
+    }
+    let source = program.ancestors().nth(3).expect("PROGRAM has 3 folders");
+    let mut result = Ok(None);
+    for folder in folders {
+        // An interrupted copy must not look like an app.
+        let draft = folder.join(format!(".Hilera-{}.app", process::id()));
+        let mut ditto = Command::new("/usr/bin/ditto");
+        // The user already allowed macOS to open this app. With the mark of a download, macOS would
+        // ask again and start the copy from a hidden folder.
+        let mut unmark = Command::new("/usr/bin/xattr");
+        unmark.args(["-dr", "com.apple.quarantine"]).arg(&draft);
+        let copied = fs::create_dir_all(folder)
+            .and_then(|()| run(ditto.arg(source).arg(&draft)))
+            .and_then(|()| run(&mut unmark))
+            .and_then(|()| fs::rename(&draft, app(folder)));
+        match copied {
+            Ok(()) => return Ok(Some(app(folder))),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&draft);
+                result = Err(error);
+            }
+        }
+    }
+    result
+}
+
+fn run(command: &mut Command) -> io::Result<()> {
+    let out = command.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(text.trim().to_string()))
 }
 
 fn find(current: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
@@ -68,6 +139,50 @@ mod tests {
 
         fs::remove_file(&program).unwrap();
         assert_eq!(find(&program, &folders), None, "the program is gone");
+    }
+
+    #[test]
+    fn the_command_of_a_release_uses_its_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        let program = dir.join(PROGRAM);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        File::create(&program).unwrap();
+        let command = dir.join("hilera");
+        symlink(&program, &command).unwrap();
+        let folders = [dir];
+        assert_eq!(find(&command, &folders).as_ref(), Some(&program));
+        assert_eq!(find(&program, &folders), None, "it already runs");
+    }
+
+    #[test]
+    fn the_app_installs_itself_in_the_first_folder_that_it_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(dir.path()).unwrap();
+        let program = dir.join("dmg").join(PROGRAM);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, "program").unwrap();
+        let mut xattr = Command::new("/usr/bin/xattr");
+        let mark = ["-w", "com.apple.quarantine", "0081;00000000;Safari;"];
+        run(xattr.args(mark).arg(&program)).unwrap();
+
+        let folders = [dir.join("system"), dir.join("home/Applications")];
+        fs::create_dir(&folders[0]).unwrap();
+        fs::set_permissions(&folders[0], fs::Permissions::from_mode(0o555)).unwrap();
+        let app = folders[1].join("Hilera.app");
+        assert_eq!(copy(&program, &folders).unwrap(), Some(app));
+        let installed = folders[1].join(PROGRAM);
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "program");
+        let marks = Command::new("/usr/bin/xattr").arg(&installed).output();
+        let marks = String::from_utf8(marks.unwrap().stdout).unwrap();
+        assert!(!marks.contains("quarantine"), "{marks}");
+        assert_eq!(fs::read_dir(&folders[1]).unwrap().count(), 1);
+
+        fs::write(&installed, "the version of the user").unwrap();
+        assert_eq!(copy(&program, &folders).unwrap(), None);
+        let text = fs::read_to_string(&installed).unwrap();
+        assert_eq!(text, "the version of the user");
     }
 
     #[test]

@@ -13,9 +13,9 @@
 	<key>CFBundleIconFile</key>
 	<string>Hilera</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>VERSION</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>VERSION</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key>

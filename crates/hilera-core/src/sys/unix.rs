@@ -559,6 +559,31 @@ pub fn replace(command: &mut Command) -> io::Error {
     command.exec()
 }
 
+/// The shell that a new terminal of this user starts. The variable `SHELL` can have another value,
+/// for example if a script started this process.
+pub fn login_shell() -> Option<std::path::PathBuf> {
+    let mut buffer = vec![0; 4096];
+    // SAFETY: all fields of `passwd` are numbers and pointers, so zero is a valid value.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: all pointers are valid during the call, and the length belongs to the buffer.
+    let code = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if code != 0 || found.is_null() || entry.pw_shell.is_null() {
+        return None;
+    }
+    // SAFETY: the system wrote a text with an end into the buffer, which still exists.
+    let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) };
+    Some(OsStr::from_bytes(shell.to_bytes()).into())
+}
+
 /// The exit code that a shell shows: 128 + signal if a signal ended the command.
 pub fn exit_code(status: ExitStatus) -> u8 {
     let code = status
