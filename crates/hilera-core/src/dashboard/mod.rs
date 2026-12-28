@@ -671,39 +671,39 @@ fn is_shell(command: &str) -> bool {
 
 /// The name of the program, without its folder.
 fn program(command: &str) -> &str {
-    file_name(split_argument(command).0)
+    file_name(split_program(command).0)
 }
 
 /// The program and its first argument if that is not an option, for example "cargo test" or
 /// "python3 render.py".
 fn short_command(command: &str) -> String {
-    let (program, rest) = split_argument(command);
+    let (program, arguments) = split_program(command);
     let program = file_name(program);
-    let argument = file_name(split_argument(rest).0);
-    if argument.is_empty() || argument.starts_with('-') {
-        return program.to_string();
+    let argument = arguments.split_whitespace().next().map(file_name);
+    match argument.filter(|argument| !argument.is_empty() && !argument.starts_with('-')) {
+        Some(argument) => format!(
+            "{program} {}",
+            argument.chars().take(40).collect::<String>()
+        ),
+        None => program.to_string(),
     }
-    let argument: String = argument.chars().take(40).collect();
-    format!("{program} {argument}")
 }
 
-/// The first argument of a command and the text after it. A command has one argument per line.
+/// The program of a command and the text after it. A command has one argument per line.
 ///
 /// Only a path keeps its spaces. Some programs replace their arguments with one text, for example
 /// "npm run build", and then the first word is the best name.
-fn split_argument(command: &str) -> (&str, &str) {
-    // After a space, the command is one text without lines, so a space ends each argument.
-    let is_in_text = command.starts_with(' ');
+fn split_program(command: &str) -> (&str, &str) {
     let command = command.trim_start();
-    let has_path = ["/", "./", "../"]
+    let is_path = ["/", "./", "../"]
         .iter()
         .any(|start| command.starts_with(start));
-    let end = if is_in_text || !has_path {
-        command.find(char::is_whitespace)
-    } else {
+    let end = if is_path {
         // The text of such a program can also start with a path, for example
         // "/a/chrome --type=renderer". It has no lines.
         command.find('\n').or_else(|| command.find(" --"))
+    } else {
+        command.find(char::is_whitespace)
     };
     command.split_at(end.unwrap_or(command.len()))
 }
@@ -1026,10 +1026,8 @@ mod tests {
         let mut test = Test::new();
         test.update();
         let xcodebuild = "/Applications/Xcode 26.app/Contents/Developer/usr/bin/xcodebuild";
-        test.dashboard.use_rows(&[
-            (20, 1, &format!("{xcodebuild}\ntest")),
-            (21, 1, &format!("/bin/sh\n{xcodebuild}\ntest")),
-        ]);
+        let command = format!("{xcodebuild}\ntest");
+        test.dashboard.use_rows(&[(20, 1, &command)]);
         let [build] = &test.dashboard.snapshot().outside[..] else {
             panic!("{:?}", test.dashboard.snapshot().outside);
         };
@@ -1048,7 +1046,7 @@ mod tests {
             name: BUILD.into(),
         });
         // The system does not give the arguments of another user.
-        let arguments = |pid| (pid == 21).then(|| "/bin/sh\n/a/xcodebuild".into());
+        let arguments = |pid| (pid == 21).then(|| "/bin/sh\n/a b/xcodebuild".into());
         test.dashboard.use_processes(&processes, arguments);
         let [build] = &test.dashboard.snapshot().outside[..] else {
             panic!("{:?}", test.dashboard.snapshot().outside);
@@ -1142,7 +1140,9 @@ mod tests {
             ("/a b/xcodebuild", "xcodebuild"),
             ("./a b/xcodebuild\n-scheme\na", "xcodebuild"),
             ("/a -- b/xcodebuild\ntest", "xcodebuild test"),
-            ("/a b/python3\n/c d/render.py\n1", "python3 render.py"),
+            ("/a b/python3\n/c/render.py\n1", "python3 render.py"),
+            // An argument that starts with "/" is not always a path.
+            ("claude\n/review pull request https://a/b", "claude review"),
             // Some programs replace their arguments with one text.
             ("npm run build", "npm run"),
             ("nginx: master process /a/nginx", "nginx: master"),
