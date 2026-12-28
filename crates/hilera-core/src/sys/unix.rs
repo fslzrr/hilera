@@ -23,7 +23,7 @@ use std::{
 };
 
 pub use computer::computer;
-pub use tasks::{Task, TaskUse, arguments, largest_child, task_use, tasks};
+pub use tasks::{Process, Task, TaskUse, arguments, largest_child, processes, task_use, tasks};
 
 use crate::{reason, say};
 use rustix::{
@@ -323,16 +323,8 @@ impl Group {
 
 /// The numbers of each process, its parent and its group, one process per line.
 fn process_table() -> io::Result<String> {
-    ps(&["pid=", "ppid=", "pgid="])
-}
-
-/// Runs "ps" for all processes, with one line per process and these columns.
-fn ps(columns: &[&str]) -> io::Result<String> {
     let mut command = Command::new("ps");
-    command.arg("-A");
-    for column in columns {
-        command.args(["-o", column]);
-    }
+    command.args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]);
     let (status, table) = output(&mut command)?;
     if !status.success() {
         return Err(io::Error::other(status.to_string()));
@@ -367,34 +359,6 @@ pub fn output(command: &mut Command) -> io::Result<(ExitStatus, String)> {
     // The output is complete, so the command is at its end.
     let status = child.wait()?;
     Ok((status, String::from_utf8_lossy(&bytes?).into_owned()))
-}
-
-/// A process of any user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Process {
-    pub pid: i32,
-    pub parent: i32,
-    pub command: String,
-}
-
-/// All processes that run now.
-pub fn processes() -> io::Result<Vec<Process>> {
-    let table = ps(&["pid=", "ppid=", "args="])?;
-    Ok(table.lines().filter_map(parse_process).collect())
-}
-
-fn parse_process(line: &str) -> Option<Process> {
-    let mut rest = line;
-    let mut word = || {
-        let (word, after) = rest.trim_start().split_once(' ')?;
-        rest = after;
-        Some(word)
-    };
-    Some(Process {
-        pid: word()?.parse().ok()?,
-        parent: word()?.parse().ok()?,
-        command: rest.trim_start().to_string(),
-    })
 }
 
 /// Places that a process uses.
@@ -633,29 +597,11 @@ mod tests {
     }
 
     #[test]
-    fn processes_have_this_process() {
-        let _guard = crate::test_guard::starts_processes();
-        let own = std::process::id() as i32;
-        let all = processes().unwrap();
-        let own = all.iter().find(|process| process.pid == own).unwrap();
-        assert!(own.command.contains("hilera_core"), "{own:?}");
-        assert!(all.iter().any(|process| process.pid == own.parent));
-    }
-
-    #[test]
     fn only_positive_numbers_are_processes() {
         assert!(process_exists(std::process::id() as i32));
         for pid in [0, -1, i32::MIN, i32::MAX] {
             assert!(!process_exists(pid), "{pid}");
         }
-    }
-
-    #[test]
-    fn a_line_of_ps() {
-        let process = parse_process("  12     1 /usr/bin/a  b c").unwrap();
-        assert_eq!((process.pid, process.parent), (12, 1));
-        assert_eq!(process.command, "/usr/bin/a  b c");
-        assert_eq!(parse_process("no process"), None);
     }
 
     #[test]

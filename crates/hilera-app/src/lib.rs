@@ -102,13 +102,7 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         });
         set_commands(cx);
         Tray::start(cx);
-        // Without a tray icon, nobody can open the window again on Linux.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() && !Tray::is_visible(cx) {
-                quit(cx);
-            }
-        })
-        .detach();
+        watch_close(cx);
         cx.spawn(async move |cx| {
             while woken.next().await.is_some() {
                 cx.update(show_window);
@@ -118,6 +112,20 @@ pub fn run(paths: Paths, in_background: bool) -> Result<(), String> {
         show_window(cx);
     });
     Ok(())
+}
+
+fn watch_close(cx: &mut App) {
+    cx.on_window_closed(|cx, _| {
+        if !cx.windows().is_empty() {
+            return;
+        }
+        Live::set_window_open(false, cx);
+        // Without a tray icon, nobody can open the window again on Linux.
+        if !Tray::is_visible(cx) {
+            quit(cx);
+        }
+    })
+    .detach();
 }
 
 /// Tells other processes that the window is visible.
@@ -182,6 +190,8 @@ fn show_window(cx: &mut App) {
         return;
     }
     cx.global_mut::<Main>().is_opening = true;
+    // This comes before the window, so that it soon has new facts.
+    Live::set_window_open(true, cx);
     let bounds = Bounds::centered(None, size(px(1180.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -232,13 +242,18 @@ mod tests {
         let cx = TestAppContext::single();
         let dir = std::path::PathBuf::from("/dev/null/queue");
         let log = dir.join("events.jsonl");
-        cx.update(|cx| {
+        let is_open = cx.update(|cx| {
+            watch_close(cx);
             Live::set(Snapshot::default(), cx);
             Cancels::start(Paths { dir, log }, cx);
             cx.set_global(Main::default());
+            let is_open = Live::window_state(cx);
             show_window(cx);
             show_window(cx);
+            is_open
         });
+        let is_open = || is_open.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(is_open());
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
         cx.update(show_window);
@@ -248,7 +263,9 @@ mod tests {
         let window = cx.windows()[0];
         cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()))
             .unwrap();
+        assert!(!is_open(), "the thread can measure less often");
         cx.update(show_window);
+        assert!(is_open());
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1, "it opens again");
     }

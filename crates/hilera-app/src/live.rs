@@ -1,11 +1,15 @@
 //! The facts of the queue, always up to date. A thread finds them, so that a slow disk or a slow
-//! "ps" never stops the window.
+//! "lsof" never stops the window.
 
 use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -24,6 +28,9 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// How often the thread measures the computer and looks for heavy work outside the queue.
 const MEASURE: Duration = Duration::from_secs(5);
+/// The same while the window is closed and the queue is empty. It must stay below the time that is a
+/// gap in the chart of the CPU use.
+const MEASURE_IDLE: Duration = Duration::from_secs(15);
 /// The start or the end of a job changes more than one file. The thread waits for all of them.
 const SETTLE: Duration = Duration::from_millis(50);
 
@@ -38,6 +45,13 @@ pub struct Live {
 struct Shared(Entity<Live>);
 impl Global for Shared {}
 
+/// Tells the thread if the window is open.
+struct WindowState {
+    is_open: Arc<AtomicBool>,
+    changed: Sender<()>,
+}
+impl Global for WindowState {}
+
 type Update = Result<Snapshot, String>;
 
 impl Live {
@@ -49,7 +63,14 @@ impl Live {
         });
         cx.set_global(Shared(live.clone()));
         let (updates, mut received) = unbounded();
-        thread::spawn(move || collect(paths, &updates));
+        let (changed, changes) = mpsc::channel();
+        let is_open = Arc::new(AtomicBool::new(false));
+        cx.set_global(WindowState {
+            is_open: is_open.clone(),
+            changed: changed.clone(),
+        });
+        let watch = Watch::new(paths.clone(), changed);
+        thread::spawn(move || collect(paths, watch, &changes, &is_open, &updates));
         cx.spawn(async move |cx| {
             while let Some(update) = received.next().await {
                 live.update(cx, |live, cx| {
@@ -67,6 +88,27 @@ impl Live {
         .detach();
     }
 
+    /// Call this when the window opens or closes. When it opens, the thread measures at once if the
+    /// last measurement is old.
+    pub fn set_window_open(is_open: bool, cx: &App) {
+        // Some tests have no thread.
+        if let Some(state) = cx.try_global::<WindowState>() {
+            state.is_open.store(is_open, Ordering::Relaxed);
+            let _ = state.changed.send(());
+        }
+    }
+
+    /// Gives the state of the window that the thread would see.
+    #[cfg(test)]
+    pub fn window_state(cx: &mut App) -> Arc<AtomicBool> {
+        let is_open = Arc::new(AtomicBool::new(false));
+        cx.set_global(WindowState {
+            is_open: is_open.clone(),
+            changed: mpsc::channel().0,
+        });
+        is_open
+    }
+
     /// Uses these facts and starts no thread.
     #[cfg(test)]
     pub fn set(snapshot: Snapshot, cx: &mut App) {
@@ -82,19 +124,30 @@ impl Live {
     }
 }
 
-/// Sends the facts each time that they change, until nobody receives them.
-fn collect(paths: Paths, updates: &UnboundedSender<Update>) {
-    let (changed, changes) = mpsc::channel();
-    let mut dashboard = Dashboard::new(paths.clone());
-    // If the system cannot watch the files, the changes come with the next measurement.
-    let mut watch = Watch::new(paths, changed);
+/// Sends the facts each time that they change, until nobody receives them. `changes` has a message
+/// for each change that `watch` sees, and for each change of `is_open`, the state of the window.
+fn collect(
+    paths: Paths,
+    mut watch: Watch,
+    changes: &Receiver<()>,
+    is_open: &AtomicBool,
+    updates: &UnboundedSender<Update>,
+) {
+    let mut dashboard = Dashboard::new(paths);
     let mut measured: Option<Instant> = None;
     loop {
-        let must_measure = measured.is_none_or(|at| at.elapsed() >= MEASURE);
-        if must_measure {
+        // If the system cannot watch the files, the changes come with the next measurement.
+        if measured.is_none_or(|at| at.elapsed() >= MEASURE) {
             watch.renew();
         }
         let jobs = dashboard.update_jobs();
+        // This comes after the update, because a new job needs a measurement soon.
+        let is_idle = !is_open.load(Ordering::Relaxed)
+            && watch.is_complete()
+            && dashboard.snapshot().active.is_empty()
+            && dashboard.snapshot().waiting.is_empty();
+        let pause = if is_idle { MEASURE_IDLE } else { MEASURE };
+        let must_measure = measured.is_none_or(|at| at.elapsed() >= pause);
         let has_failed = jobs.is_err();
         let update = match jobs {
             Ok(true) => Some(Ok(dashboard.snapshot().clone())),
@@ -115,12 +168,12 @@ fn collect(paths: Paths, updates: &UnboundedSender<Update>) {
                 return;
             }
         }
-        let rest = measured.map_or(MEASURE, |at| MEASURE.saturating_sub(at.elapsed()));
-        wait(&changes, rest);
+        let rest = measured.map_or(pause, |at| pause.saturating_sub(at.elapsed()));
+        wait(changes, rest);
     }
 }
 
-/// Waits for a change of the files, but not longer than `limit`.
+/// Waits for a change of the files or of the window, but not longer than `limit`.
 fn wait(changes: &Receiver<()>, limit: Duration) {
     if changes.recv_timeout(limit).is_ok() {
         thread::sleep(SETTLE);
@@ -151,12 +204,25 @@ impl Watch {
         }
     }
 
+    /// Tells if this sees each change of the files.
+    fn is_complete(&self) -> bool {
+        // Somebody can delete a folder and make it again since the last call of `renew`.
+        self.watcher.is_some()
+            && self.folders.iter().all(Option::is_some)
+            && self.folders == self.places().map(folder)
+    }
+
+    /// The folder of the queue and the folder of the log.
+    fn places(&self) -> [&Path; 2] {
+        let log = self.paths.log.parent().unwrap_or(Path::new("."));
+        [self.paths.dir.as_path(), log]
+    }
+
     /// Starts to watch the folders. It does nothing if it watches them already. After somebody
     /// deleted a folder, the system does not watch the new folder with the same name.
     fn renew(&mut self) {
-        let log = self.paths.log.parent().unwrap_or(Path::new("."));
-        let paths = [self.paths.dir.as_path(), log];
-        let mut folders = paths.map(folder);
+        let paths = self.places().map(Path::to_path_buf);
+        let mut folders = paths.each_ref().map(|path| folder(path));
         if self.watcher.is_some() && self.folders == folders {
             return;
         }
@@ -172,7 +238,7 @@ impl Watch {
             return;
         };
         // One of the folders can be missing. The other one is still useful.
-        for (n, path) in paths.into_iter().enumerate() {
+        for (n, path) in paths.iter().enumerate() {
             let is_second_name = n == 1 && paths[0] == paths[1];
             if !is_second_name && watcher.watch(path, RecursiveMode::NonRecursive).is_err() {
                 // The next call tries it again if the folder exists.
@@ -221,7 +287,11 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         assert_eq!(changes.try_recv(), Err(TryRecvError::Empty), "only a read");
 
+        assert!(watch.is_complete());
         fs::remove_dir_all(&paths.dir).unwrap();
+        fs::create_dir(&paths.dir).unwrap();
+        assert!(!watch.is_complete(), "it does not watch the new folder");
+        fs::remove_dir(&paths.dir).unwrap();
         watch.renew();
         quiet();
         fs::write(&paths.log, "b").unwrap();
@@ -243,8 +313,13 @@ mod tests {
             log: dir.path().join("events.jsonl"),
         };
         let log = paths.log.clone();
+        let queue = paths.dir.clone();
         let (updates, mut received) = unbounded();
-        let thread = thread::spawn(move || collect(paths, &updates));
+        let (changed, changes) = mpsc::channel();
+        let is_open = Arc::new(AtomicBool::new(true));
+        let watch = Watch::new(paths.clone(), changed.clone());
+        let is_open_too = is_open.clone();
+        let thread = thread::spawn(move || collect(paths, watch, &changes, &is_open_too, &updates));
         let mut next = || {
             futures::executor::block_on(received.next())
                 .unwrap()
@@ -267,6 +342,49 @@ mod tests {
             1,
             "it came before the next measurement"
         );
+
+        // With a closed window and an empty queue, the next measurement comes later.
+        assert_eq!(next().computer.len(), 2);
+        is_open.store(false, Ordering::Relaxed);
+        changed.send(()).unwrap();
+        let closed = Instant::now();
+        while closed.elapsed() < MEASURE + Duration::from_secs(2) {
+            // A late event of the files can send the same facts again.
+            if let Ok(update) = received.try_recv() {
+                assert_eq!(update.unwrap().computer.len(), 2);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // When the window opens, it does not wait for the rest of this time.
+        is_open.store(true, Ordering::Relaxed);
+        changed.send(()).unwrap();
+        let opened = Instant::now();
+        while futures::executor::block_on(received.next())
+            .unwrap()
+            .unwrap()
+            .computer
+            .len()
+            < 3
+        {}
+        assert!(opened.elapsed() < MEASURE, "{:?}", opened.elapsed());
+
+        // A job also ends the longer time of a closed window. As in the queue, the ticket has a lock.
+        is_open.store(false, Ordering::Relaxed);
+        let ticket = queue.join(format!("0-{now:017.6}-{}", std::process::id()));
+        let ticket = fs::File::create(ticket).unwrap();
+        ticket.lock().unwrap();
+        changed.send(()).unwrap();
+        let came = Instant::now();
+        let measured = std::iter::repeat_with(|| {
+            futures::executor::block_on(received.next())
+                .unwrap()
+                .unwrap()
+        })
+        .find(|snapshot| snapshot.computer.len() == 4)
+        .unwrap();
+        assert_eq!(measured.waiting.len(), 1);
+        let time = came.elapsed();
+        assert!(time < MEASURE + Duration::from_secs(5), "{time:?}");
 
         drop(received);
         // The next measurement sees that nobody receives the facts.

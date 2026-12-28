@@ -16,6 +16,16 @@ pub struct Task {
     pub simulator: Option<String>,
 }
 
+/// A process of any user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub pid: i32,
+    pub parent: i32,
+    /// The name of the program file, without its folder. The system keeps only its first 15 or 16
+    /// characters.
+    pub name: String,
+}
+
 /// What a process used until now.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TaskUse {
@@ -30,10 +40,10 @@ pub struct TaskUse {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use macos::{arguments, largest_child, task_use, tasks};
+pub use macos::{arguments, largest_child, processes, task_use, tasks};
 
 #[cfg(target_os = "linux")]
-pub use linux::{arguments, largest_child, task_use, tasks};
+pub use linux::{arguments, largest_child, processes, task_use, tasks};
 
 /// The memory of the largest child process that ended, in the unit of the system.
 fn max_rss_of_children() -> u64 {
@@ -48,10 +58,19 @@ fn max_rss_of_children() -> u64 {
 
 #[cfg(not(target_os = "linux"))]
 mod macos {
-    use super::{Task, TaskUse};
+    use super::{Process, Task, TaskUse};
     use std::{ffi::CStr, mem, ptr, sync::LazyLock};
 
     pub fn tasks() -> Vec<Task> {
+        pids().into_iter().filter_map(task).collect()
+    }
+
+    /// All processes that run now. The list is empty if the system does not give it.
+    pub fn processes() -> Vec<Process> {
+        pids().into_iter().filter_map(process).collect()
+    }
+
+    fn pids() -> Vec<i32> {
         // SAFETY: without a buffer, the function only returns the number of processes.
         let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
         // Processes can start between the two calls.
@@ -60,7 +79,29 @@ mod macos {
         // SAFETY: the function writes `size` bytes at most.
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
         pids.truncate(usize::try_from(count).unwrap_or(0));
-        pids.into_iter().filter_map(task).collect()
+        pids
+    }
+
+    /// Returns `None` for a process that is gone. The system gives these few facts also for a
+    /// process of another user.
+    fn process(pid: i32) -> Option<Process> {
+        let size = mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+        // SAFETY: all zeros is a good value for this type, and the function writes `size` bytes at
+        // most.
+        let info = unsafe {
+            let mut info: libc::proc_bsdshortinfo = mem::zeroed();
+            let buffer = (&raw mut info).cast();
+            let written = libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, buffer, size);
+            (written == size).then_some(info)?
+        };
+        // A long name can use the whole field, without a zero at its end.
+        let name = info.pbsi_comm.iter().map(|c| *c as u8);
+        let name: Vec<_> = name.take_while(|c| *c != 0).collect();
+        Some(Process {
+            pid,
+            parent: info.pbsi_ppid as i32,
+            name: String::from_utf8_lossy(&name).into_owned(),
+        })
     }
 
     /// Returns `None` for a process of another user and for a process that is gone.
@@ -115,7 +156,7 @@ mod macos {
         f64::from(base.numer) / f64::from(base.denom.max(1)) / 1e9
     });
 
-    /// The arguments of a process, one per line.
+    /// The arguments of a process, one per line. `None` for a process of another user.
     pub fn arguments(pid: i32) -> Option<String> {
         // The longest list of arguments that macOS allows. The system uses only the first part of
         // the buffer, and only that part costs memory.
@@ -165,13 +206,11 @@ mod macos {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Task, TaskUse};
+    use super::{Process, Task, TaskUse};
     use std::fs;
 
     pub fn tasks() -> Vec<Task> {
-        let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-        let pids = entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
-        pids.filter_map(|pid| {
+        let task = |pid| {
             let stat = Stat::read(pid)?;
             Some(Task {
                 pid,
@@ -180,8 +219,26 @@ mod linux {
                 started: stat.number(19)?,
                 simulator: None,
             })
-        })
-        .collect()
+        };
+        pids().filter_map(task).collect()
+    }
+
+    /// All processes that run now. The list is empty if the system does not give it.
+    pub fn processes() -> Vec<Process> {
+        let process = |pid| {
+            let stat = Stat::read(pid)?;
+            Some(Process {
+                pid,
+                parent: stat.number(1)?,
+                name: stat.name,
+            })
+        };
+        pids().filter_map(process).collect()
+    }
+
+    fn pids() -> impl Iterator<Item = i32> {
+        let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
+        entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
     }
 
     pub fn task_use(pid: i32) -> Option<TaskUse> {
@@ -194,19 +251,27 @@ mod linux {
         })
     }
 
-    /// The file "stat" of a process from the third field on. The second field is the name of the
-    /// program, and it can contain spaces.
-    struct Stat(String);
+    /// The file "stat" of a process. The second field is the name of the program in parentheses,
+    /// and it can contain spaces and parentheses.
+    struct Stat {
+        name: String,
+        /// The third field and all fields after it.
+        rest: String,
+    }
 
     impl Stat {
         fn read(pid: i32) -> Option<Self> {
             let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
             let text = String::from_utf8_lossy(&bytes);
-            Some(Self(text.rsplit_once(')')?.1.to_string()))
+            let (start, rest) = text.rsplit_once(')')?;
+            Some(Self {
+                name: start.split_once('(')?.1.to_string(),
+                rest: rest.to_string(),
+            })
         }
 
         fn number<T: std::str::FromStr>(&self, field: usize) -> Option<T> {
-            self.0.split_whitespace().nth(field)?.parse().ok()
+            self.rest.split_whitespace().nth(field)?.parse().ok()
         }
     }
 
@@ -216,9 +281,14 @@ mod linux {
         value.try_into().unwrap_or(1).max(1)
     }
 
-    /// Linux has no simulators, so nobody needs the arguments.
-    pub fn arguments(_: i32) -> Option<String> {
-        None
+    /// The arguments of a process, one per line. `None` for a process without arguments, for
+    /// example a part of the system.
+    pub fn arguments(pid: i32) -> Option<String> {
+        let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        // A zero ends each argument.
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+        let text = String::from_utf8_lossy(bytes).replace('\0', "\n");
+        (!text.is_empty()).then_some(text)
     }
 
     /// The memory of the largest child process that ended, in bytes.
@@ -253,12 +323,29 @@ mod tests {
         let task = tasks().into_iter().find(|task| task.pid == pid).unwrap();
         assert_eq!(task.parent, std::process::id() as i32);
         assert_eq!(task.group, rustix::process::getpgrp().as_raw_pid());
-        #[cfg(target_os = "macos")]
         assert_eq!(arguments(pid).unwrap(), format!("sh\n-c\n{work}\na word"));
         drop(shell.stdin.take());
         shell.wait().unwrap();
         assert!(task_use(pid).is_none());
         assert!(largest_child() > 10_000);
+    }
+
+    #[test]
+    fn processes_have_the_processes_of_all_users() {
+        let _guard = crate::test_guard::starts_processes();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let all = processes();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let find = |pid| all.iter().find(|process| process.pid == pid);
+        let expected = Process {
+            pid: child.id() as i32,
+            parent: std::process::id() as i32,
+            name: "sleep".into(),
+        };
+        assert_eq!(find(expected.pid), Some(&expected));
+        // The first process belongs to root.
+        assert_eq!(find(1).unwrap().parent, 0);
     }
 
     #[test]
