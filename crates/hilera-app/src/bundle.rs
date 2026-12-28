@@ -15,7 +15,7 @@ use std::{
 use hilera_core::{Paths, reason};
 
 /// The same text is in `macos/Info.plist`.
-const ID: &str = "com.fslzrr.hilera";
+pub(crate) const ID: &str = "com.fslzrr.hilera";
 pub(crate) const PROGRAM: &str = "Hilera.app/Contents/MacOS/Hilera";
 
 /// Tells if macOS started this process because the user opened the bundle. macOS then gives no
@@ -147,7 +147,7 @@ fn copy(program: &Path, folders: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     result
 }
 
-pub(crate) fn run(command: &mut Command) -> io::Result<()> {
+fn run(command: &mut Command) -> io::Result<()> {
     let out = command.output()?;
     if out.status.success() {
         return Ok(());

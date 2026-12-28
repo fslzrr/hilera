@@ -5,21 +5,34 @@
 //! can use it at any time, so there must be no moment without an app.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::{Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use hilera_core::reason;
-use rustix::fs::{Access, CWD, RenameFlags, access, renameat_with};
+use rustix::{
+    fs::{Access, CWD, RenameFlags, access, renameat_with},
+    process::getuid,
+};
 
 use super::{Owner, Progress, Release, download};
-use crate::bundle::{self, run};
+use crate::bundle;
 
-/// Apple made the certificate of the new app for the developer of Hilera, and the app is Hilera. The
+/// Apple made the certificate of the new app for the developer of Hilera and notarized the app, and the
+/// app is Hilera. `make-dmg.sh` tests each release with the same file. The
 /// names of the fields are the ones that Apple gives to "Developer ID" certificates. The team ID alone
 /// proves nothing, because everybody can write it into a signature.
-const REQUIREMENT: &str = r#"=identifier "com.fslzrr.hilera" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "96LNKVKKG5""#;
+const REQUIREMENT: &str = include_str!("../../../../macos/update-requirement.txt");
+
+/// How long one program of macOS can take. Without a limit, the window could show "Installs" forever.
+const LIMIT: Duration = Duration::from_secs(300);
+
+/// An update and the clean-up at the start of the app use the same folder.
+static FOLDER: Mutex<()> = Mutex::new(());
 
 /// The app of a release can replace itself if it is installed. A copy in another place, for example
 /// in the DMG file, does not look for updates. `command` tells the user about such a copy.
@@ -50,14 +63,20 @@ fn cask(app: &Path, folders: &[&Path]) -> Option<String> {
     cask.file_name().into_string().ok()
 }
 
-/// The hidden folder of an update.
+/// The hidden folder of an update. Another user of this Mac has another one, because nobody can delete
+/// the files of another user.
 fn work_folder(app: &Path) -> PathBuf {
     let name = app.file_name().unwrap_or_default().to_string_lossy();
-    app.with_file_name(format!(".{name}-update"))
+    app.with_file_name(format!(".{name}-update-{}", getuid().as_raw()))
 }
 
-/// Removes the files of an update.
+/// Removes the files of an update that was interrupted.
 pub(super) fn clean(app: &Path) {
+    let _guard = FOLDER.lock().unwrap_or_else(PoisonError::into_inner);
+    remove_work(app);
+}
+
+fn remove_work(app: &Path) {
     let work = work_folder(app);
     if fs::symlink_metadata(&work).is_err() {
         return;
@@ -74,19 +93,30 @@ pub(super) fn install(
     release: &Release,
     tell: &dyn Fn(Progress),
 ) -> Result<(), String> {
-    let result = replace(app, release, REQUIREMENT, tell);
-    clean(app);
+    install_checked(app, release, tell, &is_authentic)
+}
+
+/// The tests have no certificate of Apple, so they use another `check`.
+fn install_checked(
+    app: &Path,
+    release: &Release,
+    tell: &dyn Fn(Progress),
+    check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let _guard = FOLDER.lock().unwrap_or_else(PoisonError::into_inner);
+    let result = replace(app, release, tell, check);
+    remove_work(app);
     result
 }
 
 fn replace(
     app: &Path,
     release: &Release,
-    requirement: &str,
     tell: &dyn Fn(Progress),
+    check: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let (address, size) = release.file.as_ref().ok_or("the release has no DMG file")?;
-    clean(app);
+    remove_work(app);
     let work = work_folder(app);
     // This comes before the download, so that the user does not wait for nothing. macOS needs the
     // second permission to move an app to another folder.
@@ -103,7 +133,7 @@ fn replace(
     tell(Progress::Installs);
     let new = work.join("Hilera.app");
     copy_from(&file, &work.join("dmg"), &new)?;
-    is_authentic(&new, requirement)?;
+    check(&new)?;
     is_right_version(&new, release)?;
     // The new app gets the place of the old one and the old one gets the place of the new one.
     renameat_with(CWD, &new, CWD, app, RenameFlags::EXCHANGE)
@@ -125,13 +155,39 @@ fn copy_from(file: &Path, mount: &Path, new: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot copy the new version: {}", reason(&error)))
 }
 
+/// Runs a program of macOS and stops it after `LIMIT`.
+fn run(command: &mut Command) -> io::Result<()> {
+    run_for(command, LIMIT)
+}
+
+fn run_for(command: &mut Command, limit: Duration) -> io::Result<()> {
+    // These programs write at most a few lines, so the pipe never gets full.
+    let command = command.stdin(Stdio::null()).stdout(Stdio::null());
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    let start = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > limit {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other("macOS did not answer"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(text.trim().to_string()))
+}
+
 /// Makes sure that the app has the certificate of the developer, that Apple checked it and that nobody
 /// changed it later.
-fn is_authentic(new: &Path, requirement: &str) -> Result<(), String> {
+fn is_authentic(new: &Path) -> Result<(), String> {
     let mut codesign = Command::new("/usr/bin/codesign");
     codesign
-        .args(["--verify", "--strict", "--deep", "--check-notarization"])
-        .args(["-R", requirement])
+        .args(["--verify", "--strict", "--deep"])
+        .args(["-R", &format!("={REQUIREMENT}")])
         .arg(new);
     run(&mut codesign).map_err(|error| {
         let text = reason(&error);
@@ -261,11 +317,29 @@ mod tests {
         assert_eq!((s.version().as_str(), s.files()), ("0.0.1", 1));
     }
 
+    /// codesign gives the same exit code for a wrong app as for a requirement with an error.
     #[test]
-    fn an_app_that_somebody_changed_is_not_authentic() {
-        let s = Sample::new();
-        fs::write(s.app.join(PROGRAM), "other").unwrap();
-        assert!(is_authentic(&s.app, r#"=identifier "com.fslzrr.hilera""#).is_err());
+    fn the_requirement_has_no_error_and_needs_the_notarization() {
+        let mut csreq = Command::new("/usr/bin/csreq");
+        let text = output(csreq.args(["-r", &format!("={REQUIREMENT}"), "-t"])).unwrap();
+        for part in [
+            r#"identifier "com.fslzrr.hilera" and anchor apple generic"#,
+            r#"certificate leaf[subject.OU] = "96LNKVKKG5""#,
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(text.ends_with("and notarized"), "{text}");
+        let id = format!("identifier \"{}\"", crate::bundle::ID);
+        assert!(text.starts_with(&id));
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_gives_an_error() {
+        let start = Instant::now();
+        let mut sleep = Command::new("/bin/sleep");
+        let error = run_for(sleep.arg("60"), Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.to_string(), "macOS did not answer");
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
@@ -280,11 +354,9 @@ mod tests {
         assert!(numbers("26.10") > numbers("26.9.1"));
     }
 
-    /// The tests have no certificate of Apple, so this has the steps after the signature.
     #[test]
     fn the_new_app_gets_the_place_of_the_old_one() {
         let s = Sample::new();
-        let release = publish("2.0.0", "11.0");
         // An update that was interrupted.
         let work = work_folder(&s.app);
         fs::create_dir(&work).unwrap();
@@ -293,14 +365,21 @@ mod tests {
         assert_eq!(s.files(), 1);
 
         fs::create_dir(&work).unwrap();
-        let (address, size) = release.file.as_ref().unwrap();
-        let file = work.join("Hilera.dmg");
-        download(address, *size, &file, &|_| {}).unwrap();
-        let new = work.join("Hilera.app");
-        copy_from(&file, &work.join("dmg"), &new).unwrap();
-        is_right_version(&new, &release).unwrap();
-        renameat_with(CWD, &new, CWD, &s.app, RenameFlags::EXCHANGE).unwrap();
-        clean(&s.app);
+        fs::write(work.join("Hilera.dmg"), "old").unwrap();
+        let check = |new: &Path| {
+            assert_eq!(s.version(), "0.0.1", "the old app is still there");
+            assert_eq!(info(new, "CFBundleShortVersionString").unwrap(), "2.0.0");
+            Ok(())
+        };
+        let release = publish("2.0.0", "11.0");
+        install_checked(&s.app, &release, &|_| {}, &check).unwrap();
+        assert_eq!((s.version().as_str(), s.files()), ("2.0.0", 1));
+
+        // The release says 3.0.0, but the file has an old version.
+        let mut old = publish("1.0.0", "11.0");
+        old.version = Version::parse("3.0.0").unwrap();
+        let error = install_checked(&s.app, &old, &|_| {}, &|_| Ok(())).unwrap_err();
+        assert_eq!(error, "the file has version 1.0.0");
         assert_eq!((s.version().as_str(), s.files()), ("2.0.0", 1));
     }
 

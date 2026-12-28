@@ -31,7 +31,7 @@ Installed apps use these things to update themselves. If you change one of them,
 - the name `Hilera.app` in the DMG file and the bundle ID `com.fslzrr.hilera`
 - the team ID `96LNKVKKG5` of the certificate. A new certificate of the same team works.
 
-The code for this is in `crates/hilera-app/src/update.rs` and `crates/hilera-app/src/update/macos.rs`.
+The file `macos/update-requirement.txt` has the rule for the signature. The app uses it before an update, and `make-dmg.sh` tests each release with it before the release is public. The code of the updater is in `crates/hilera-app/src/update.rs` and `crates/hilera-app/src/update/macos.rs`.
 
 ## One time: the certificate and the secrets
 
